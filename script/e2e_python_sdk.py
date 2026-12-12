@@ -13,6 +13,38 @@ import io
 import json
 import os
 import sys
+import time
+
+TRANSIENT_NOT_READY_PATTERNS = (
+    "此数据暂时还未准备好",
+    "此數據暫時還未準備好",
+    "数据暂时还未准备好",
+    "數據暫時還未準備好",
+    "not ready",
+)
+
+
+def is_transient_not_ready(msg):
+    lowered = (msg or "").lower()
+    return any(pat in lowered for pat in TRANSIENT_NOT_READY_PATTERNS)
+
+
+def call_with_retry(fn, label, *, ok_code, max_attempts=6, delay_s=3.0, sleep_fn=time.sleep):
+    for attempt in range(1, max_attempts + 1):
+        ret, data = fn()
+        if ret == ok_code:
+            return data
+        if attempt < max_attempts and is_transient_not_ready(str(data)):
+            sys.stderr.write(
+                scrub_secrets(
+                    f"[e2e_python_sdk] {label} transient not-ready "
+                    f"(attempt {attempt}/{max_attempts}); retrying in {delay_s}s...\n"
+                )
+            )
+            sleep_fn(delay_s)
+            continue
+        raise RuntimeError(f"{label} failed: {data}")
+    raise RuntimeError(f"{label} failed after {max_attempts} attempts")
 
 
 def is_truthy(val):
@@ -44,20 +76,64 @@ def _flush_sdk_logs(buf):
             sys.stderr.write("\n")
 
 
-def _extract_simulate_acc_ids(acc_df, sim_env_value):
+def _normalize_str(val):
+    if val is None:
+        return ""
+    text = str(val).strip()
+    return "" if text.lower() in ("nan", "none", "") else text
+
+
+def _normalize_str_list(val):
+    if val is None:
+        return []
+    if hasattr(val, "tolist") and not isinstance(val, (str, bytes)):
+        val = val.tolist()
+    if isinstance(val, (list, tuple, set)):
+        items = [_normalize_str(item) for item in val]
+        return [item for item in items if item]
+    text = _normalize_str(val)
+    return [text] if text else []
+
+
+def _format_acc_label(acc):
+    sim_type = acc.get("sim_acc_type") or "UNKNOWN"
+    markets = acc.get("trdmarket_auth") or []
+    markets_str = ",".join(markets) if markets else "NONE"
+    return f"sim_acc_type={sim_type},trdmarket_auth=[{markets_str}]"
+
+
+def _extract_simulate_accounts(acc_df, sim_env_value):
     if acc_df is None or len(acc_df) == 0:
         return []
     sim_df = acc_df[acc_df["trd_env"] == sim_env_value]
     count = len(sim_df)
     if count == 0:
         return []
-    acc_ids = []
+    accounts = []
     for idx in range(count):
-        acc_ids.append(int(sim_df.iloc[idx]["acc_id"]))
-    return acc_ids
+        row = sim_df.iloc[idx]
+        accounts.append(
+            {
+                "acc_id": int(row["acc_id"]),
+                "sim_acc_type": _normalize_str(row.get("sim_acc_type")),
+                "trdmarket_auth": _normalize_str_list(row.get("trdmarket_auth")),
+                "acc_status": _normalize_str(row.get("acc_status")),
+            }
+        )
+    accounts.sort(key=lambda item: 0 if item["sim_acc_type"].upper() == "STOCK" else 1)
+    return accounts
 
 
-def run_probe(host, port, rsa_key, security_firm="NONE", futu_mod=None):
+def run_probe(
+    host,
+    port,
+    rsa_key,
+    security_firm="NONE",
+    futu_mod=None,
+    max_query_attempts=5,
+    retry_delay_s=3.0,
+    sleep_fn=time.sleep,
+):
     sdk_out = io.StringIO()
     try:
         with contextlib.redirect_stdout(sdk_out):
@@ -103,42 +179,115 @@ def run_probe(host, port, rsa_key, security_firm="NONE", futu_mod=None):
                 security_firm=firm,
             )
             try:
-                ret, acc_df = trd_ctx.get_acc_list()
-                if ret != futu_mod.RET_OK:
-                    raise RuntimeError(f"get_acc_list failed: {acc_df}")
+                selected = None
+                accinfo_df = None
+                sim_accounts = []
+                for attempt in range(1, max_query_attempts + 1):
+                    ret, acc_df = trd_ctx.get_acc_list()
+                    if ret != futu_mod.RET_OK:
+                        raise RuntimeError(f"get_acc_list failed: {acc_df}")
 
-                sim_acc_ids = _extract_simulate_acc_ids(acc_df, futu_mod.TrdEnv.SIMULATE)
-                if not sim_acc_ids:
-                    raise RuntimeError("No TrdEnv.SIMULATE paper-trade account returned by get_acc_list")
+                    sim_accounts = _extract_simulate_accounts(
+                        acc_df, futu_mod.TrdEnv.SIMULATE
+                    )
+                    if not sim_accounts:
+                        raise RuntimeError(
+                            "No TrdEnv.SIMULATE paper-trade account returned by get_acc_list"
+                        )
 
-                sim_acc_id = sim_acc_ids[0]
+                    if attempt == 1:
+                        summary = [
+                            {
+                                "sim_acc_type": acc["sim_acc_type"],
+                                "trdmarket_auth": acc["trdmarket_auth"],
+                                "acc_status": acc["acc_status"],
+                            }
+                            for acc in sim_accounts
+                        ]
+                        sys.stderr.write(
+                            scrub_secrets(
+                                f"[e2e_python_sdk] simulate_accounts="
+                                f"{json.dumps(summary, ensure_ascii=False)}\n"
+                            )
+                        )
 
-                ret, accinfo_df = trd_ctx.accinfo_query(
-                    trd_env=futu_mod.TrdEnv.SIMULATE,
-                    acc_id=sim_acc_id,
-                    refresh_cache=True,
-                )
-                if ret != futu_mod.RET_OK:
-                    raise RuntimeError(f"accinfo_query(SIMULATE) failed: {accinfo_df}")
+                    attempt_errors = []
+                    any_transient = False
+                    for acc in sim_accounts:
+                        ret, data = trd_ctx.accinfo_query(
+                            trd_env=futu_mod.TrdEnv.SIMULATE,
+                            acc_id=acc["acc_id"],
+                            refresh_cache=False,
+                        )
+                        if ret == futu_mod.RET_OK:
+                            if len(data) >= 1:
+                                selected = acc
+                                accinfo_df = data
+                                break
+                            msg = "returned 0 rows"
+                            transient = False
+                        else:
+                            msg = str(data)
+                            transient = is_transient_not_ready(msg)
+                        if transient:
+                            any_transient = True
+                        attempt_errors.append((_format_acc_label(acc), msg))
+
+                    if selected is not None:
+                        break
+
+                    error_summary = "; ".join(
+                        f"{label}: {msg}" for label, msg in attempt_errors
+                    )
+                    if any_transient and attempt < max_query_attempts:
+                        sys.stderr.write(
+                            scrub_secrets(
+                                f"[e2e_python_sdk] accinfo_query(SIMULATE) not ready across "
+                                f"{len(sim_accounts)} account(s) "
+                                f"(attempt {attempt}/{max_query_attempts}): {error_summary}; "
+                                f"retrying in {retry_delay_s}s...\n"
+                            )
+                        )
+                        sleep_fn(retry_delay_s)
+                        continue
+                    raise RuntimeError(
+                        scrub_secrets(
+                            f"accinfo_query(SIMULATE) failed across all {len(sim_accounts)} "
+                            f"account(s): {error_summary}"
+                        )
+                    )
+
+                if selected is None or accinfo_df is None:
+                    raise RuntimeError("accinfo_query(SIMULATE) failed to select an account")
+
                 accinfo_rows = len(accinfo_df)
-                if accinfo_rows < 1:
-                    raise RuntimeError("accinfo_query(SIMULATE) returned 0 rows")
+                sim_acc_id = selected["acc_id"]
 
-                ret, pos_df = trd_ctx.position_list_query(
-                    trd_env=futu_mod.TrdEnv.SIMULATE,
-                    acc_id=sim_acc_id,
-                    refresh_cache=True,
+                pos_df = call_with_retry(
+                    lambda: trd_ctx.position_list_query(
+                        trd_env=futu_mod.TrdEnv.SIMULATE,
+                        acc_id=sim_acc_id,
+                        refresh_cache=False,
+                    ),
+                    "position_list_query(SIMULATE)",
+                    ok_code=futu_mod.RET_OK,
+                    max_attempts=max_query_attempts,
+                    delay_s=retry_delay_s,
+                    sleep_fn=sleep_fn,
                 )
-                if ret != futu_mod.RET_OK:
-                    raise RuntimeError(f"position_list_query(SIMULATE) failed: {pos_df}")
 
-                ret, ord_df = trd_ctx.order_list_query(
-                    trd_env=futu_mod.TrdEnv.SIMULATE,
-                    acc_id=sim_acc_id,
-                    refresh_cache=True,
+                ord_df = call_with_retry(
+                    lambda: trd_ctx.order_list_query(
+                        trd_env=futu_mod.TrdEnv.SIMULATE,
+                        acc_id=sim_acc_id,
+                        refresh_cache=False,
+                    ),
+                    "order_list_query(SIMULATE)",
+                    ok_code=futu_mod.RET_OK,
+                    max_attempts=max_query_attempts,
+                    delay_s=retry_delay_s,
+                    sleep_fn=sleep_fn,
                 )
-                if ret != futu_mod.RET_OK:
-                    raise RuntimeError(f"order_list_query(SIMULATE) failed: {ord_df}")
             finally:
                 trd_ctx.close()
     finally:
@@ -151,7 +300,9 @@ def run_probe(host, port, rsa_key, security_firm="NONE", futu_mod=None):
             "trd_logined": trd_logined,
             "server_ver": str(server_ver) if server_ver is not None else None,
         },
-        "simulate_account_count": len(sim_acc_ids),
+        "simulate_account_count": len(sim_accounts),
+        "selected_sim_acc_type": selected["sim_acc_type"],
+        "selected_trdmarket_auth": selected["trdmarket_auth"],
         "accinfo": {"ok": True, "rows": accinfo_rows},
         "positions": {"ok": True, "rows": len(pos_df)},
         "orders": {"ok": True, "rows": len(ord_df)},
