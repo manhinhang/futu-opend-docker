@@ -144,6 +144,7 @@ jobs:
       - name: Run FutuOpenD E2E suite (${{ matrix.base_img }})
         env:
           CI: "true"
+          DOCKER_BUILD_NETWORK: default
           E2E_FAIL_ON_2FA: "true"
           E2E_REQUIRE_PYTHON_SDK: "true"
           E2E_PYTHON_BIN: python
