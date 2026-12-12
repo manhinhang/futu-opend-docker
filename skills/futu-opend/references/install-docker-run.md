@@ -37,7 +37,10 @@ run it".
    ```
 
    The volume mount on `/home/futu/.com.futunn.FutuOpenD` persists the
-   login session across `docker rm -f && docker run` cycles.
+   login session (including `RememberAccList.dat`) across `docker rm -f && docker run`
+   cycles. After bootstrapping `RememberAccList.dat` on a first interactive
+   login, subsequent runs can pass `-e FUTU_OPEND_LOGIN_BY_REMEMBER=1` without
+   password env vars, plus any optional `FUTU_OPEND_*` CLI overrides (see `README.md`).
 
    The README example uses `-p 11111:11111 -p 22222:22222` instead of
    `--network host`. Bridge networking has been observed to silently fail
@@ -57,7 +60,7 @@ run it".
 ## Persistent login session
 
 `-v futu-opend-data:/home/futu/.com.futunn.FutuOpenD` keeps the
-device-whitelist token. To wipe it (forces a fresh SMS):
+device-whitelist token and `RememberAccList.dat`. To wipe it (forces a fresh SMS):
 
 ```bash
 docker rm -f futu-opend

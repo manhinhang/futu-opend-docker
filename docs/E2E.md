@@ -37,12 +37,12 @@ The "ready" gate before tests run waits for OpenD's log line `>>>WebSocket监听
 ```text
 e2e.test.mjs (before)
     │
-    ├── preflight()              docker, futu.pem, opend_version.json, env-var creds
+    ├── preflight()              docker, futu.pem (or LOCAL_RSA_FILE_PATH), opend_version.json, env creds
     │                             (or pre-populated .env.e2e)
-    ├── readEnvCredentials() ── FUTU_ACCOUNT_ID + FUTU_ACCOUNT_PWD_MD5 (preferred)
-    │                             or the deprecated FUTU_ACCOUNT_PWD, from process.env
+    ├── readEnvCredentials() ── FUTU_ACCOUNT_ID + FUTU_ACCOUNT_PWD_MD5 (preferred),
+    │                             deprecated FUTU_ACCOUNT_PWD, or FUTU_OPEND_LOGIN_BY_REMEMBER=1
     │   └── writeEnvFile()       .env.e2e (mode 0600)
-    │                             • FUTU_ACCOUNT_ID / FUTU_ACCOUNT_PWD_MD5 or FUTU_ACCOUNT_PWD (login)
+    │                             • FUTU_ACCOUNT_ID / FUTU_ACCOUNT_PWD_MD5 or FUTU_OPEND_LOGIN_BY_REMEMBER=1
     │                             • LOCAL_RSA_FILE_PATH (host bind-mount)
     │                             • FUTU_OPEND_WEBSOCKET_PORT=33333 / FUTU_OPEND_WEBSOCKET_IP=0.0.0.0
     │                               (read by start.sh inside the container)
@@ -51,12 +51,10 @@ e2e.test.mjs (before)
     ├── composeUp() ──────────── docker compose --build                          (script/lib/docker.mjs)
     │                             -f docker-compose.yaml --env-file .env.e2e
     └── waitForReady()           tail logs → gate on >>>WebSocket监听地址 / fail-fast on >>>登录失败
-                                 along the way: detect 2FA prompt → file-drop or TTY prompt
-                                                → sendTelnetCommand() to port 22222 with CRLF
 
 it() × 6
 
-after → fullCleanup() → composeDown -v [+ rm .env.e2e if generated]
+after → fullCleanup() → composeDown [-v unless login_by_remember] [+ rm .env.e2e if generated]
 ```
 
 A single compose file (`docker-compose.yaml`) is used. Container env values come from compose-time interpolation (`${VAR:-default}` in the `environment:` block); a user-created `.env` (copied from the tracked `.env.example` template; the user-local `.env` is gitignored) is auto-loaded for the bare `docker compose up` case, and the e2e test passes `--env-file .env.e2e` to inject real creds + WebSocket settings. The compose file uses `network_mode: host` (and `build.network: host`) by default — verified necessary for OpenD's outbound to Futu on this setup; bridge networking silently produces `>>>登录失败,网络异常`.
@@ -64,7 +62,7 @@ A single compose file (`docker-compose.yaml`) is used. Container env values come
 ## Prerequisites (one-time)
 
 1. **Docker daemon running.**
-2. **`FUTU_ACCOUNT_ID` plus `FUTU_ACCOUNT_PWD_MD5` (preferred) or the deprecated `FUTU_ACCOUNT_PWD` env vars set** in the shell that runs `npm run test:e2e`. The test reads them directly from `process.env` and writes the generated `.env.e2e` itself. Source them however you like — 1Password CLI, password manager, manual export. With the `op` CLI:
+2. **`FUTU_ACCOUNT_ID` plus `FUTU_ACCOUNT_PWD_MD5` (preferred), the deprecated `FUTU_ACCOUNT_PWD`, or `FUTU_OPEND_LOGIN_BY_REMEMBER=1` env vars set** in the shell that runs `npm run test:e2e`. When `FUTU_OPEND_LOGIN_BY_REMEMBER=1` is set (and `RememberAccList.dat` is already cached in `futu-opend-data`), password env vars are optional and cleanup runs `docker compose down --remove-orphans` without `-v` so the remembered session persists. The test reads them directly from `process.env` and writes the generated `.env.e2e` itself. Source them however you like — 1Password CLI, password manager, manual export. With the `op` CLI:
 
    ```bash
    export FUTU_ACCOUNT_ID=$(op read "op://<vault>/<item>/username")
@@ -76,7 +74,7 @@ A single compose file (`docker-compose.yaml`) is used. Container env values come
 
    Replace `<vault>` and `<item>` with your own UUIDs (extract from your 1Password share URL: `&v=<vault>&i=<item>`). The test never invokes `op` — it has no opinion on where the values come from. If you can't set env vars in the launching shell (e.g. non-interactive agent), see the **Pre-populating .env.e2e** subsection below.
 
-3. **`./futu.pem` exists with mode `0644`.**
+3. **`./futu.pem` exists with mode `0644`** (or point `LOCAL_RSA_FILE_PATH` at an existing `0644` key file).
 
    ```bash
    openssl genrsa -out futu.pem 1024
@@ -135,7 +133,7 @@ FUTU_OPEND_WEBSOCKET_IP=0.0.0.0
 FUTU_OPEND_VER=10.12.7208   # mirror opend_version.json's stableVersion
 ```
 
-Write it with mode `0600`. The test will leave a pre-populated `.env.e2e` alone on cleanup; only files it generated itself get unlinked.
+Write it with mode `0600`. The test will leave a pre-populated `.env.e2e` alone on cleanup; only files it generated itself get unlinked. If `FUTU_OPEND_LOGIN_BY_REMEMBER=1` is set in `.env.e2e` or the environment, `fullCleanup()` preserves `futu-opend-data` across runs. Both `npm run test:e2e` and `npm run test:k8s` accept `FUTU_OPEND_LOGIN_BY_REMEMBER=1` (with `e2e.k8s.test.mjs` injecting `FUTU_OPEND_LOGIN_BY_REMEMBER: "1"` onto the Deployment container env) and `LOCAL_RSA_FILE_PATH`.
 
 ## 2FA / SMS handling
 

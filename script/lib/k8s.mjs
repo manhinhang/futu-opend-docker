@@ -86,6 +86,25 @@ export async function kubectlCreateNamespace ({ namespace, context }) {
   }
 }
 
+async function kubectlApplyJson ({ manifest, namespace = null, context, label = 'manifest' }) {
+  const args = [...kubectlContextArgs(context)]
+  if (namespace) args.push('-n', namespace)
+  args.push('apply', '-f', '-')
+
+  await new Promise((resolve, reject) => {
+    const child = spawn('kubectl', args, { stdio: ['pipe', 'pipe', 'pipe'] })
+    let stderr = ''
+    child.stderr.on('data', (c) => { stderr += c.toString() })
+    child.once('error', reject)
+    child.once('exit', (code) => {
+      if (code === 0) resolve()
+      else reject(new Error(`kubectl apply ${label} failed (exit ${code}):\n${stderr}`))
+    })
+    child.stdin.write(JSON.stringify(manifest))
+    child.stdin.end()
+  })
+}
+
 // Create (or replace) a generic Secret. Both files and literals are piped to
 // `kubectl apply -f -` as a single Secret manifest on stdin — secret values
 // never appear in argv (no /proc/<pid>/cmdline exposure on shared hosts).
@@ -116,29 +135,47 @@ export async function kubectlCreateSecretGeneric ({
 
   // `kubectl apply` is idempotent (create-or-update), so we don't need a
   // separate delete step. Streaming via stdin keeps all values out of argv.
-  await new Promise((resolve, reject) => {
-    const child = spawn('kubectl', [
-      ...kubectlContextArgs(context),
-      '-n', namespace,
-      'apply', '-f', '-'
-    ], { stdio: ['pipe', 'pipe', 'pipe'] })
-    let stderr = ''
-    child.stderr.on('data', (c) => { stderr += c.toString() })
-    child.once('error', reject)
-    child.once('exit', (code) => {
-      if (code === 0) resolve()
-      else reject(new Error(`kubectl apply secret failed (exit ${code}):\n${stderr}`))
-    })
-    child.stdin.write(JSON.stringify(manifest))
-    child.stdin.end()
-  })
+  await kubectlApplyJson({ manifest, namespace, context, label: 'secret' })
 }
 
-export async function kubectlApplyKustomize ({ kustomizeDir, context }) {
-  await execFileP('kubectl', [
+export async function kubectlApplyKustomize ({ kustomizeDir, context, extraDeploymentEnv = null }) {
+  if (!extraDeploymentEnv || Object.keys(extraDeploymentEnv).length === 0) {
+    await execFileP('kubectl', [
+      ...kubectlContextArgs(context),
+      'apply', '-k', kustomizeDir
+    ], { maxBuffer: 16 * 1024 * 1024 })
+    return
+  }
+
+  const { stdout } = await execFileP('kubectl', [
     ...kubectlContextArgs(context),
-    'apply', '-k', kustomizeDir
+    'apply', '-k', kustomizeDir,
+    '--dry-run=client', '-o', 'json'
   ], { maxBuffer: 16 * 1024 * 1024 })
+
+  const doc = JSON.parse(stdout)
+  const items = doc.kind === 'List' ? (doc.items ?? []) : [doc]
+  const deployment = items.find(
+    (item) => item?.kind === 'Deployment' && item?.metadata?.name === 'futu-opend'
+  )
+  if (!deployment) {
+    throw new Error('Deployment "futu-opend" not found in kustomize output')
+  }
+  const container = deployment.spec?.template?.spec?.containers?.find(
+    (c) => c.name === 'futu-opend'
+  )
+  if (!container) {
+    throw new Error('Container "futu-opend" not found in Deployment "futu-opend"')
+  }
+  container.env = container.env ?? []
+  for (const [name, value] of Object.entries(extraDeploymentEnv)) {
+    const entry = { name, value: String(value) }
+    const idx = container.env.findIndex((e) => e.name === name)
+    if (idx >= 0) container.env[idx] = entry
+    else container.env.push(entry)
+  }
+
+  await kubectlApplyJson({ manifest: doc, context, label: 'kustomize' })
 }
 
 export async function kubectlGetPodName ({ selector, namespace, context }) {

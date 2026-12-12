@@ -98,6 +98,50 @@ spec:
             #   value: "33333"
             # - name: FUTU_OPEND_WEBSOCKET_IP
             #   value: "0.0.0.0"
+            # - name: FUTU_OPEND_WEBSOCKET_KEY_MD5
+            #   valueFrom:
+            #     secretKeyRef:
+            #       name: futu-credentials
+            #       key: FUTU_OPEND_WEBSOCKET_KEY_MD5
+            #       optional: true
+            # - name: FUTU_OPEND_WEBSOCKET_PRIVATE_KEY
+            #   value: "/.futu/ws.key"
+            # - name: FUTU_OPEND_WEBSOCKET_CERT
+            #   value: "/.futu/ws.crt"
+            # Uncomment to log in using the remembered password cached in the
+            # futu-opend-data PVC (passes -login_account and -login_by_remember=1
+            # to FutuOpenD and ignores password env vars). Requires FUTU_ACCOUNT_ID.
+            # - name: FUTU_OPEND_LOGIN_BY_REMEMBER
+            #   value: "1"
+            # Optional FutuOpenD CLI overrides (unset uses FutuOpenD.xml / OpenD defaults).
+            # - name: FUTU_OPEND_LOGIN_REGION
+            #   value: "hk"
+            # - name: FUTU_OPEND_AREA_CODE
+            #   value: "852"
+            # - name: FUTU_OPEND_LANG
+            #   value: "en"
+            # - name: FUTU_OPEND_LOG_LEVEL
+            #   value: "info"
+            # - name: FUTU_OPEND_LOG_PATH
+            #   value: "/home/futu/.com.futunn.FutuOpenD/Log"
+            # - name: FUTU_OPEND_NO_MONITOR
+            #   value: "1"
+            # - name: FUTU_OPEND_SIMULATE_TRADE
+            #   value: "enable"
+            # - name: FUTU_OPEND_PUSH_PROTO_TYPE
+            #   value: "0"
+            # - name: FUTU_OPEND_QOT_PUSH_FREQUENCY
+            #   value: "1000"
+            # - name: FUTU_OPEND_PRICE_REMINDER_PUSH
+            #   value: "1"
+            # - name: FUTU_OPEND_AUTO_HOLD_QUOTE_RIGHT
+            #   value: "1"
+            # - name: FUTU_OPEND_FUTURE_TRADE_API_TIME_ZONE
+            #   value: "UTC+8"
+            # - name: FUTU_OPEND_PDT_PROTECTION
+            #   value: "1"
+            # - name: FUTU_OPEND_DTCALL_CONFIRMATION
+            #   value: "1"
           volumeMounts:
             - name: rsa-key
               mountPath: /.futu

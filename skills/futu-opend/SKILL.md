@@ -25,8 +25,10 @@ docs — link to them. Source-of-truth files cited inline below.
 - **Target** — `compose` (default when cwd is this repo), `docker-run`
   (no compose), or `k8s` (Kubernetes manifests under `k8s/`).
 - **Data volume** — `futu-opend-data` named volume mounted at
-  `/home/futu/.com.futunn.FutuOpenD`. Holds the device-whitelist token and
-  CAPTCHA PNG. Wiping it forces a fresh SMS prompt on next login.
+  `/home/futu/.com.futunn.FutuOpenD`. Holds the device-whitelist token,
+  remembered-password store (`F3CNN/LoginInfo/RememberAccList.dat`), and
+  CAPTCHA PNG. Wiping it forces a fresh SMS prompt (and clears any
+  remembered-password state) on next login.
 - **Telnet port** — `22222`. The 2FA delivery channel (CRLF-terminated
   commands). Distinct from the API port `11111`.
 
@@ -92,8 +94,11 @@ files; `>>>API启用RSA: 否` is the silent-failure signature).
 
 ### 4. Collect credentials
 
-Ask for `FUTU_ACCOUNT_ID` and the account password (one-time). Compute the
-MD5 hash locally and only persist the hash:
+Ask for `FUTU_ACCOUNT_ID` and the account password (one-time) — unless the
+user has an existing `futu-opend-data` volume with `RememberAccList.dat`
+and explicitly requests `FUTU_OPEND_LOGIN_BY_REMEMBER=1`, in which case
+password env vars may be omitted. Compute the MD5 hash locally and only
+persist the hash:
 
 ```bash
 read -rsp 'Futu password: ' FUTU_ACCOUNT_PWD; echo
@@ -108,7 +113,15 @@ Hard rules:
   both leak `FUTU_ACCOUNT_PWD` and (less catastrophically) the MD5 hash.
 - Prefer `FUTU_ACCOUNT_PWD_MD5` everywhere. The plaintext form is a
   deprecated legacy fallback and `start.sh` emits a stderr warning when
-  only the plaintext is set (see `script/start.sh:6-11`).
+  only the plaintext is set.
+- When `FUTU_OPEND_LOGIN_BY_REMEMBER=1` is set (requires `FUTU_ACCOUNT_ID`),
+  `start.sh` passes `-login_account` + `-login_by_remember=1` to `FutuOpenD`
+  and comments out `<login_pwd_md5>` in `/tmp/FutuOpenD.xml` (ignoring any
+  password env vars).
+- Optional `FUTU_OPEND_*` CLI overrides (e.g. `FUTU_OPEND_LOGIN_REGION`,
+  `FUTU_OPEND_LANG`, `FUTU_OPEND_LOG_LEVEL`, `FUTU_OPEND_NO_MONITOR`,
+  `FUTU_OPEND_SIMULATE_TRADE`, `FUTU_OPEND_FUTURE_TRADE_API_TIME_ZONE`)
+  are strictly validated in `script/start.sh` (see `README.md`).
 
 ### 5. Materialize config and bring it up
 
