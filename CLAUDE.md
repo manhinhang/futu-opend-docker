@@ -28,10 +28,13 @@ docker compose down -v         # wipes the persisted login session
 
 # Single unit test
 node --test script/check_version.test.js
-npm run test:unit              # alias for the line above
+npm run test:unit              # alias for all Node unit tests (script/*.test.js)
+python3 -m unittest discover -s script -p 'test_*.py'
 
 # Full e2e suite (real login, ~10 min budget). See docs/E2E.md for prereqs.
 npm run test:e2e
+BASE_IMG=centos npm run test:e2e
+E2E_REQUIRE_PYTHON_SDK=1 npm run test:e2e
 
 # Scrape Futu's download page for new versions
 node script/check_version.js
@@ -51,9 +54,9 @@ echo 123456 > /tmp/futu-sms-code
 
 1. **`Dockerfile`** — multi-stage. Build stages on `ubuntu:22.04` / `centos:centos7`; runtime stages on `ubuntu:18.04` (bionic, binary compat) / `centos:centos7`. Targets `final-ubuntu-target` (default for compose and the `final` alias) and `final-centos-target`. Each runtime stage creates the non-root `futu` user and pre-creates `/home/futu/.com.futunn.FutuOpenD` so a named volume mount inherits `futu:futu` ownership.
 2. **`script/start.sh`** — runtime brain. Strictly validates `FUTU_OPEND_LOGIN_BY_REMEMBER` and 17 optional `FUTU_OPEND_*` CLI/XML flags up front, `sed`-templates `FutuOpenD.xml` (commenting out `<login_pwd_md5>` when unused and keeping `FUTU_OPEND_WEBSOCKET_KEY_MD5` in XML only, never argv), MD5-hashes `FUTU_ACCOUNT_PWD` only when needed (emitting a stderr deprecation warning), conditionally enables WebSocket when `FUTU_OPEND_WEBSOCKET_PORT` is set, and replaces bash via `exec "$FUTU_OPEND_BIN" "${FUTU_OPEND_ARGS[@]}"` so FutuOpenD runs as PID 1 (forwarding container signals and preserving `docker attach` stdin).
-3. **`docker-compose.yaml`** — `network_mode: host` (mandatory; bridge silently fails) plus the named volume `futu-opend-data` for login session persistence. Healthcheck is a TCP probe on `127.0.0.1:11111` (see gotcha below).
-4. **`script/e2e.test.mjs` + `script/lib/docker.mjs`** — local-only `node:test` e2e suite. 6 assertions, telnet-based 2FA delivery, file-drop fallback for non-TTY runs. Full architecture in [docs/E2E.md](docs/E2E.md).
-5. **`.github/workflows/publish.yml`** — matrix CI (`BASE_IMG` × `FUTU_OPEND_VER`) → GHCR. A `dorny/paths-filter` step skips the build when changes are limited to `README.md`, `LICENSE`, `.github/workflows/check-ver-update.yml`, or `.github/workflows/lint.yml`.
+3. **`docker-compose.yaml`** — `network_mode: host` (mandatory; bridge silently fails), `build.target: final-${BASE_IMG:-ubuntu}-target`, plus the named volume `futu-opend-data` for login session persistence. Healthcheck is a TCP probe on `127.0.0.1:11111` (see gotcha below).
+4. **`script/e2e.test.mjs` + `script/lib/docker.mjs` + `script/lib/futu-client.mjs` + `script/e2e_python_sdk.py`** — `node:test` e2e suite (9 assertions). Covers container/WebSocket readiness, interactive telnet login for FutuOpenD 10.10+/10.12+ (`FUTU_ACCOUNT_PWD` kept in Node memory when `FUTU_ACCOUNT_PWD_MD5` is present), RSA-encrypted OpenAPI `InitConnect` + AES-CBC `GetGlobalState` / `Trd_GetAccList` (`TrdEnv_Simulate`), and official `futu-api` Python SDK verification; uses telnet 2FA locally and fails fast on 2FA/CAPTCHA in CI (`E2E_FAIL_ON_2FA=1` / `CI=true`). Full architecture in [docs/E2E.md](docs/E2E.md).
+5. **`.github/workflows/publish.yml` & `.github/workflows/e2e.yml`** — `publish.yml` builds/pushes `BASE_IMG` × `FUTU_OPEND_VER` → GHCR; `e2e.yml` runs Node + Python unit tests on all PRs and sequential `ubuntu` → `centos` live E2E runs using the paper-trade secrets (`FUTU_ACCOUNT_ID`, `FUTU_ACCOUNT_PWD_MD5`, `FUTU_ACCOUNT_PWD`), skipping docs-only changes and fork PRs.
 
 ## Critical gotchas
 

@@ -5,11 +5,13 @@ services:
       # Host network for apt-get reliability — the default docker bridge
       # has connectivity issues with archive.ubuntu.com on some setups.
       # If your Docker daemon disallows host-network builds (security
-      # policy), drop this line and rely on bridge net for the build.
-      network: host
+      # policy or Buildx Bake without --allow=network.host), override with
+      # DOCKER_BUILD_NETWORK=default.
+      network: ${DOCKER_BUILD_NETWORK:-host}
+      target: final-${BASE_IMG:-ubuntu}-target
       args:
         FUTU_OPEND_VER: ${FUTU_OPEND_VER}
-        BASE_IMG: ubuntu
+        BASE_IMG: ${BASE_IMG:-ubuntu}
     container_name: futu-opend
     stdin_open: true
     tty: true

@@ -41,13 +41,19 @@ Docker containerization for Futu OpenD — a trading API gateway for Futu Securi
 │   ├── check_version.js    # Version scraper with retry, timeout, validation
 │   ├── check_version.test.js   # Unit tests (node:test, CJS)
 │   ├── start.test.js       # Unit tests for start.sh CLI/XML flags (node:test, CJS)
-│   ├── e2e.test.mjs        # E2E suite (node:test, ESM, 6 assertions, live OpenD)
+│   ├── docker.test.js      # Unit tests for interactive telnet login driver (node:test, CJS)
+│   ├── futu_client.test.js # Unit tests for Futu OpenAPI TCP client (node:test, CJS)
+│   ├── e2e_python_sdk.py   # Official futu-api Python SDK RSA + paper-trade probe
+│   ├── test_e2e_python_sdk.py  # Unit tests for e2e_python_sdk.py (unittest)
+│   ├── requirements-e2e.txt    # Python SDK dependency (futu-api) for E2E
+│   ├── e2e.test.mjs        # E2E suite (node:test, ESM, 9 assertions, live OpenD)
 │   ├── e2e.k8s.test.mjs    # K8s manifest-equivalence harness (ESM, kind|existing backend)
 │   └── lib/
 │       ├── docker.mjs      # compose / inspect / telnet helpers (ESM)
+│       ├── futu-client.mjs # Zero-dependency Futu OpenAPI TCP client (ESM)
 │       ├── k8s.mjs         # kind / kubectl / port-forward helpers (ESM)
-│       └── _pending/       # Parked: futu-api SDK round-trip experiment (not active)
-└── .github/workflows/      # CI: publish, lint, version-check, auto-merge
+│       └── _pending/       # Parked: Node futu-api SDK round-trip experiment (not active)
+└── .github/workflows/      # CI: publish, e2e, lint, version-check, auto-merge
 ```
 
 ## WHERE TO LOOK
@@ -59,11 +65,13 @@ Docker containerization for Futu OpenD — a trading API gateway for Futu Securi
 | Change CI triggers                     | `.github/workflows/publish.yml`                                   | Matrix: BASE_IMG × VERSION → GHCR                                                                          |
 | Update config template                 | `FutuOpenD.xml`                                                   | Placeholders: `<api_port>`, `<login_pwd_md5>`, etc.                                                        |
 | Version detection                      | `script/check_version.js`                                         | Scraper with retry, timeout, validation                                                                    |
-| Run unit tests                         | `script/*.test.js`                                                | `npm run test:unit` (`check_version.test.js`, `update_docs_version.test.js`, `start.test.js`)              |
-| Run e2e suite                          | `script/e2e.test.mjs`                                             | `npm run test:e2e`; needs creds + `futu.pem` (see docs/E2E.md)                                             |
+| Run unit tests                         | `script/*.test.js`, `script/test_*.py`                            | `npm run test:unit` + `python3 -m unittest discover -s script -p 'test_*.py'`                              |
+| Run e2e suite                          | `script/e2e.test.mjs`                                             | `npm run test:e2e` (also runs in `.github/workflows/e2e.yml`); needs creds + `futu.pem` (see docs/E2E.md)  |
+| Node OpenAPI TCP client                | `script/lib/futu-client.mjs`                                      | `InitConnect` (RSA) + `GetGlobalState` / `Trd_GetAccList` (AES-CBC)                                        |
+| Python SDK E2E probe                   | `script/e2e_python_sdk.py`                                        | Official `futu-api` `OpenQuoteContext` + `OpenSecTradeContext` (`TrdEnv.SIMULATE`)                         |
 | Run k8s e2e                            | `script/e2e.k8s.test.mjs`                                         | `npm run test:k8s` (kind = manifest-only) or `K8S_E2E_BACKEND=existing npm run test:k8s`                   |
 | Deploy on k8s                          | `k8s/`                                                            | `kubectl apply -k k8s/`; SMS/CAPTCHA flow at [k8s/README.md](k8s/README.md)                                |
-| Compose helpers (Node)                 | `script/lib/docker.mjs`                                           | `composeUp`, `sendTelnetCommand`, `tailLogs`, `inspectHealth`                                              |
+| Compose helpers (Node)                 | `script/lib/docker.mjs`                                           | `composeUp`, `driveInteractiveTelnetLogin`, `sendTelnetCommand`, `tailLogs`, `inspectHealth`               |
 | K8s helpers (Node)                     | `script/lib/k8s.mjs`                                              | `createKindCluster`, `kindLoadImage`, `tailKubectlLogs`, `startPortForward`                                |
 | Enable WebSocket                       | `script/start.sh` (websocket section)                             | Set `FUTU_OPEND_WEBSOCKET_PORT` (default disabled)                                                         |
 | Persist login session                  | `docker-compose.yaml` `futu-opend-data`                           | Mounted at `/home/futu/.com.futunn.FutuOpenD`                                                              |
@@ -123,12 +131,12 @@ Docker containerization for Futu OpenD — a trading API gateway for Futu Securi
 
 ## E2E TEST HARNESS
 
-Local-only `node:test` suite that drives a real login. CI keeps its existing exit-code gate.
+`node:test` suite that drives a real login locally and in GitHub Actions (`.github/workflows/e2e.yml`).
 
-- **Entrypoint**: `script/e2e.test.mjs` — 6 assertions (health ≠ unhealthy, `pgrep`, TCP `11111`, no login-failure markers, WebSocket HTTP `101` on `33333`, post-test health).
-- **Helpers**: `script/lib/docker.mjs` — `composeUp`, `composeDown`, `sendTelnetCommand`, `tailLogs`, `inspectHealth`, `waitForHealthy`.
-- **Inputs**: `FUTU_ACCOUNT_ID` plus `FUTU_ACCOUNT_PWD_MD5` (preferred) or the deprecated `FUTU_ACCOUNT_PWD` env vars, or a pre-populated `.env.e2e` (mode `0600`).
-- **2FA**: telnet to `22222` with CRLF; non-TTY drop at `/tmp/futu-sms-code` polled every 1 s (5 min budget).
+- **Entrypoint**: `script/e2e.test.mjs` — 9 assertions (health ≠ unhealthy, `pgrep`, TCP `11111`, no login-failure markers + `>>>API启用RSA: 是`, WebSocket HTTP `101` on `33333`, Node OpenAPI `InitConnect` + `GetGlobalState`, Node OpenAPI `Trd_GetAccList` simulated account, Python `futu-api` SDK RSA + simulated account queries, post-test health).
+- **Helpers**: `script/lib/docker.mjs` (`composeUp`, `composeDown`, `sendTelnetCommand`, `tailLogs`, `inspectHealth`), `script/lib/futu-client.mjs` (`probeOpenApi`), `script/e2e_python_sdk.py`.
+- **Inputs**: `FUTU_ACCOUNT_ID` plus `FUTU_ACCOUNT_PWD_MD5` (preferred) or the deprecated `FUTU_ACCOUNT_PWD` env vars, or a pre-populated `.env.e2e` (mode `0600`). Optional `BASE_IMG=ubuntu|centos`, `E2E_FAIL_ON_2FA=1`, `E2E_REQUIRE_PYTHON_SDK=1`, `E2E_PYTHON_BIN`.
+- **2FA**: telnet to `22222` with CRLF; non-TTY drop at `/tmp/futu-sms-code` locally (5 min budget); fails fast on 2FA/CAPTCHA when `CI=true` or `E2E_FAIL_ON_2FA=1`.
 - **Ready signal**: log marker `>>>WebSocket监听地址` (post-login) plus TCP probes on `11111` and `33333`.
 - **Run**: `npm run test:e2e` (10-minute overall budget).
 - **Full prerequisites & architecture**: see [docs/E2E.md](docs/E2E.md).

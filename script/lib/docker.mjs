@@ -8,6 +8,11 @@ const execFileP = promisify(execFile)
 
 export const CONTAINER_NAME = 'futu-opend'
 
+export const ACCOUNT_PROMPT_RE = /(请输入账号|請輸入賬號|Please enter account)/i
+export const PASSWORD_PROMPT_RE = /(请输入密码|請輸入密碼|Please enter password)/i
+export const REMEMBER_PROMPT_RE = /(是否记住密码|是否記住密碼|remember the password)/i
+const LOGIN_STARTED_RE = /(Logging in|正在登录|正在登入|Login Method|登录方式|登入方式)/i
+
 export function dockerAvailable () {
   try {
     execFileSync('docker', ['--version'], { stdio: 'ignore' })
@@ -163,5 +168,127 @@ export function sendTelnetCommand (line, {
     sock.once('error', settle)
     sock.once('end', () => settle(null))
     setTimeout(() => settle(null), readForMs)
+  })
+}
+
+/**
+ * Drive FutuOpenD's interactive telnet login sequence (account -> password -> remember Y/N)
+ * over a single stateful TCP connection to port 22222.
+ * Never logs or includes accountId or password in error messages.
+ */
+export function driveInteractiveTelnetLogin ({
+  accountId,
+  password,
+  remember = false,
+  host = '127.0.0.1',
+  port = 22222,
+  timeoutMs = 15_000,
+  bannerDelayMs = 200,
+  finishDelayMs = 300
+} = {}) {
+  if (!accountId || typeof accountId !== 'string') {
+    return Promise.reject(
+      new Error('FutuOpenD prompted interactively for account, but FUTU_ACCOUNT_ID is not set')
+    )
+  }
+  if (!password || typeof password !== 'string') {
+    return Promise.reject(
+      new Error('FutuOpenD prompted interactively for password, but FUTU_ACCOUNT_PWD is not set')
+    )
+  }
+  if (/[\r\n]/.test(accountId)) {
+    return Promise.reject(new Error('FUTU_ACCOUNT_ID contains invalid newline characters'))
+  }
+  if (/[\r\n]/.test(password)) {
+    return Promise.reject(new Error('FUTU_ACCOUNT_PWD contains invalid newline characters'))
+  }
+
+  return new Promise((resolve, reject) => {
+    const sock = net.connect(port, host)
+    let buf = ''
+    let cursor = 0
+    let state = 'wait_banner' // wait_banner -> wait_password -> wait_remember -> finishing -> done
+    let settled = false
+    let bannerTimer = null
+    let finishTimer = null
+
+    const overallTimer = setTimeout(() => {
+      finish(new Error(`Interactive telnet login timed out in state "${state}" after ${timeoutMs}ms`))
+    }, timeoutMs)
+
+    function cleanupTimers () {
+      clearTimeout(overallTimer)
+      if (bannerTimer) { clearTimeout(bannerTimer); bannerTimer = null }
+      if (finishTimer) { clearTimeout(finishTimer); finishTimer = null }
+    }
+
+    function finish (err, result) {
+      if (settled) return
+      settled = true
+      state = 'done'
+      cleanupTimers()
+      try { sock.end() } catch { /* ignore */ }
+      try { sock.destroy() } catch { /* ignore */ }
+      err ? reject(err) : resolve(result)
+    }
+
+    function sendLine (line, nextState) {
+      if (settled) return
+      cursor = buf.length
+      state = nextState
+      sock.write(`${line}\r\n`, (err) => {
+        if (err) finish(err)
+      })
+    }
+
+    function sendAccountIfWaiting () {
+      if (state !== 'wait_banner' || settled) return
+      if (bannerTimer) { clearTimeout(bannerTimer); bannerTimer = null }
+      sendLine(accountId, 'wait_password')
+    }
+
+    function advanceState () {
+      const tail = buf.slice(cursor)
+      if (state === 'wait_banner') {
+        if (ACCOUNT_PROMPT_RE.test(tail)) {
+          sendAccountIfWaiting()
+        } else if (PASSWORD_PROMPT_RE.test(tail)) {
+          if (bannerTimer) { clearTimeout(bannerTimer); bannerTimer = null }
+          sendLine(password, 'wait_remember')
+        }
+        return
+      }
+      if (state === 'wait_password' && PASSWORD_PROMPT_RE.test(tail)) {
+        sendLine(password, 'wait_remember')
+        return
+      }
+      if (state === 'wait_remember' && REMEMBER_PROMPT_RE.test(tail)) {
+        sendLine(remember ? 'Y' : 'N', 'finishing')
+        finishTimer = setTimeout(() => finish(null, { completed: true }), finishDelayMs)
+        return
+      }
+      if (state === 'finishing' && LOGIN_STARTED_RE.test(tail)) {
+        finish(null, { completed: true })
+      }
+    }
+
+    sock.once('connect', () => {
+      bannerTimer = setTimeout(sendAccountIfWaiting, bannerDelayMs)
+    })
+
+    sock.on('data', (chunk) => {
+      buf += chunk.toString('utf8').replace(/\r/g, '')
+      advanceState()
+    })
+
+    sock.once('error', (err) => finish(err))
+    sock.once('end', () => {
+      if (state === 'finishing') finish(null, { completed: true })
+      else finish(new Error(`Telnet socket ended unexpectedly in state "${state}"`))
+    })
+    sock.once('close', () => {
+      if (state === 'finishing') finish(null, { completed: true })
+      else finish(new Error(`Telnet socket closed unexpectedly in state "${state}"`))
+    })
   })
 }
