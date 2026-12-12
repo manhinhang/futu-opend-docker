@@ -26,6 +26,7 @@ jobs:
               - '!LICENSE'
               - '!.github/workflows/check-ver-update.yml'
               - '!.github/workflows/lint.yml'
+              - '!.github/workflows/e2e.yml'
 
   extract-version:
     needs: check-paths

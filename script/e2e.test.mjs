@@ -19,18 +19,22 @@
 
 import { describe, before, after, it } from 'node:test'
 import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
 import { existsSync, readFileSync, writeFileSync, unlinkSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createInterface } from 'node:readline/promises'
 import { stdin as input, stdout as output } from 'node:process'
+import { promisify } from 'node:util'
 import net from 'node:net'
 
 import {
+  ACCOUNT_PROMPT_RE,
   CONTAINER_NAME,
   composeUp,
   composeDown,
   dockerAvailable,
+  driveInteractiveTelnetLogin,
   getLogs,
   inspectExitCode,
   inspectHealth,
@@ -38,6 +42,13 @@ import {
   sendTelnetCommand,
   tailLogs
 } from './lib/docker.mjs'
+import {
+  probeOpenApi,
+  RET_TYPE_SUCCEED,
+  TRD_ENV
+} from './lib/futu-client.mjs'
+
+const execFileP = promisify(execFile)
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const PROJECT_DIR = resolve(HERE, '..')
@@ -50,7 +61,12 @@ const OPEND_VERSION_FILE = resolve(PROJECT_DIR, 'opend_version.json')
 
 const WS_PORT = 33333
 const API_PORT = 11111
+const TELNET_PORT = 22222
 const SMS_DROP_FILE = '/tmp/futu-sms-code'
+const BASE_IMG = (process.env.BASE_IMG || 'ubuntu').trim().toLowerCase()
+if (!['ubuntu', 'centos'].includes(BASE_IMG)) {
+  throw new Error(`Invalid BASE_IMG "${BASE_IMG}" (expected "ubuntu" or "centos")`)
+}
 
 const TIMEOUTS = {
   // overall budget for waitForReady (compose up → WS listener log marker)
@@ -66,9 +82,10 @@ const TIMEOUTS = {
   testRun: 10 * 60 * 1000
 }
 
-// Patterns FutuOpenD emits when it needs the SMS verification code.
+// Patterns FutuOpenD emits when it needs the SMS verification code or CAPTCHA.
 // Match conservatively — a false positive here would block the test.
 const TWO_FA_RE = /(input_phone_verify_code|verify code|短信验证码|手机验证码)/i
+const CAPTCHA_RE = /(input_pic_verify_code|PicVerifyCode|图形验证码|图片验证码)/i
 
 // Set E2E_DEBUG=1 to log best-effort cleanup failures that are normally swallowed.
 const debugLog = process.env.E2E_DEBUG
@@ -103,6 +120,26 @@ function parseBoolFlag (raw, name) {
   if (['', '0', 'false', 'no', 'off'].includes(norm)) return false
   if (['1', 'true', 'yes', 'on'].includes(norm)) return true
   throw new Error(`Invalid ${name} value "${raw}" (expected 1/true/yes/on or 0/false/no/off)`)
+}
+
+const NON_INTERACTIVE_CI =
+  parseBoolFlag(process.env.E2E_FAIL_ON_2FA, 'E2E_FAIL_ON_2FA') ||
+  parseBoolFlag(process.env.CI, 'CI')
+
+function scrubSecrets (text) {
+  if (!text) return text
+  let out = text
+  const candidates = new Set([
+    ...ctx.secretValues,
+    process.env.FUTU_ACCOUNT_ID,
+    process.env.FUTU_ACCOUNT_PWD_MD5,
+    process.env.FUTU_ACCOUNT_PWD
+  ])
+  for (const val of candidates) {
+    const trimmed = val?.trim()
+    if (trimmed) out = out.replaceAll(trimmed, '***')
+  }
+  return out
 }
 
 function parseEnvFile (text) {
@@ -192,12 +229,17 @@ function writeEnvFile ({ accountId, accountPwdMd5, accountPwd, loginByRemember }
     lines.push(`FUTU_ACCOUNT_PWD=${accountPwd}`)
   }
   lines.push(
+    `BASE_IMG=${BASE_IMG}`,
     `LOCAL_RSA_FILE_PATH=${PEM_FILE}`,
-    `FUTU_OPEND_IP=0.0.0.0`,
+    'FUTU_OPEND_IP=0.0.0.0',
     `FUTU_OPEND_WEBSOCKET_PORT=${WS_PORT}`,
     'FUTU_OPEND_WEBSOCKET_IP=0.0.0.0',
+    `FUTU_OPEND_SIMULATE_TRADE=${process.env.FUTU_OPEND_SIMULATE_TRADE || 'enable'}`,
     `FUTU_OPEND_VER=${readStableOpendVersion()}`
   )
+  if (process.env.FUTU_OPEND_LOGIN_REGION) {
+    lines.push(`FUTU_OPEND_LOGIN_REGION=${process.env.FUTU_OPEND_LOGIN_REGION}`)
+  }
   writeFileSync(ENV_FILE, lines.join('\n') + '\n', { mode: 0o600 })
 }
 
@@ -262,12 +304,22 @@ function tcpProbe (port, host = '127.0.0.1', timeoutMs = TIMEOUTS.tcpProbe) {
 // OpenD log markers that indicate post-login state.
 // Only printed once login completes successfully — the WS listener is
 // announced *after* the credential check passes.
-const READY_MARKER_RE = />>>WebSocket监听地址/
-const LOGIN_FAIL_RE = /(?:>>>登录失败|Login failed)/i
+const READY_MARKER_RE = /(?:>>>\s*WebSocket监听地址|WebSocket Listening Address)/i
+const LOGIN_FAIL_RE = /(?:>>>\s*登录失败|登录失败|Login failed)/i
+
+async function waitForPort (port, timeoutMs = 5_000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (await tcpProbe(port)) return true
+    await new Promise((r) => setTimeout(r, 250))
+  }
+  return false
+}
 
 // Single loop that drives the container to a "ready to serve OpenAPI" state.
 // Watches OpenD's log stream for:
-//   - 2FA prompts (handled at most once via telnet)
+//   - interactive account/password prompts (FutuOpenD 10.10+/10.12+, one-shot via telnet)
+//   - 2FA / CAPTCHA prompts (fail fast in CI; telnet SMS locally)
 //   - the WS-listener-up marker (post-login signal)
 //   - login-failure markers (fail fast)
 // Ready when the log marker AND a TCP probe to both ports succeed —
@@ -277,22 +329,68 @@ const LOGIN_FAIL_RE = /(?:>>>登录失败|Login failed)/i
 async function waitForReady (timeoutMs) {
   const deadline = Date.now() + timeoutMs
 
+  let interactiveLoginStarted = false
+  let interactiveLoginError = null
+  let interactiveLoginP = null
   let twoFaSent = false
   let twoFaPending = false
   let smsHandlerP = null
+  let twoFaError = null
   let readyMarkerSeen = false
   let loginFailLine = null
+
+  function triggerInteractiveLoginOnce () {
+    if (interactiveLoginStarted || interactiveLoginError) return
+    interactiveLoginStarted = true
+    output.write('[e2e] interactive login prompt detected; submitting credentials via telnet…\n')
+    interactiveLoginP = (async () => {
+      const telnetReady = await waitForPort(TELNET_PORT, 5_000)
+      if (!telnetReady) {
+        throw new Error(`Telnet control port ${TELNET_PORT} not reachable for interactive login`)
+      }
+      await driveInteractiveTelnetLogin({
+        accountId: ctx.interactiveCreds.accountId,
+        password: ctx.interactiveCreds.password,
+        remember: ctx.loginByRemember,
+        host: '127.0.0.1',
+        port: TELNET_PORT
+      })
+      output.write('[e2e] interactive credentials submitted via telnet\n')
+    })().catch((err) => {
+      interactiveLoginError = err
+      output.write(`[e2e] interactive login failed: ${scrubSecrets(err.message)}\n`)
+    })
+  }
 
   const stopTail = tailLogs(
     CONTAINER_NAME,
     (line) => {
       if (READY_MARKER_RE.test(line)) readyMarkerSeen = true
       if (LOGIN_FAIL_RE.test(line)) loginFailLine = line
-      if (!twoFaPending && !twoFaSent && TWO_FA_RE.test(line)) {
+      if (!interactiveLoginStarted && ACCOUNT_PROMPT_RE.test(line)) {
+        triggerInteractiveLoginOnce()
+      }
+      if (!twoFaError && CAPTCHA_RE.test(line)) {
+        if (NON_INTERACTIVE_CI) {
+          twoFaError = new Error(
+            `OpenD requested picture CAPTCHA in non-interactive CI mode: ${scrubSecrets(line.trim())}`
+          )
+        } else {
+          output.write(`[e2e] picture CAPTCHA requested: ${scrubSecrets(line.trim())}\n`)
+        }
+      }
+      if (!twoFaPending && !twoFaSent && !twoFaError && TWO_FA_RE.test(line)) {
+        if (NON_INTERACTIVE_CI) {
+          twoFaError = new Error(
+            `OpenD requested SMS 2FA in non-interactive CI mode: ${scrubSecrets(line.trim())}`
+          )
+          return
+        }
         twoFaPending = true
         smsHandlerP = promptAndSendSmsCode()
           .then(() => { twoFaSent = true })
           .catch((err) => {
+            twoFaError = err
             output.write(`[e2e] SMS handler failed: ${err.message}\n`)
           })
           .finally(() => {
@@ -310,15 +408,37 @@ async function waitForReady (timeoutMs) {
       if (exit !== null && exit !== 0) {
         const logs = await getLogs().catch(() => '')
         throw new Error(
-          `container exited with code ${exit}.\n--- last logs ---\n${logs.slice(-2000)}`
+          `container exited with code ${exit}.\n--- last logs ---\n${scrubSecrets(logs.slice(-2000))}`
         )
       }
 
       if (loginFailLine) {
         const logs = await getLogs().catch(() => '')
         throw new Error(
-          `OpenD login failed: ${loginFailLine.trim()}\n--- last logs ---\n${logs.slice(-1500)}`
+          `OpenD login failed: ${scrubSecrets(loginFailLine.trim())}\n--- last logs ---\n${scrubSecrets(logs.slice(-1500))}`
         )
+      }
+
+      if (interactiveLoginError) {
+        const logs = await getLogs().catch(() => '')
+        throw new Error(
+          `${scrubSecrets(interactiveLoginError.message)}\n--- last logs ---\n${scrubSecrets(logs.slice(-2000))}`
+        )
+      }
+
+      if (twoFaError) {
+        const logs = await getLogs().catch(() => '')
+        throw new Error(
+          `${twoFaError.message}\n--- last logs ---\n${scrubSecrets(logs.slice(-2000))}`
+        )
+      }
+
+      // Fallback in case FutuOpenD emits the interactive prompt without a trailing newline.
+      if (!interactiveLoginStarted && !readyMarkerSeen) {
+        const logs = await getLogs().catch(() => '')
+        if (ACCOUNT_PROMPT_RE.test(logs.replace(/\r/g, ''))) {
+          triggerInteractiveLoginOnce()
+        }
       }
 
       const health = await inspectHealth(CONTAINER_NAME)
@@ -330,7 +450,10 @@ async function waitForReady (timeoutMs) {
       const wsUp = apiUp && (await tcpProbe(WS_PORT))
 
       if (readyMarkerSeen && apiUp && wsUp) {
+        if (interactiveLoginP) await interactiveLoginP
+        if (interactiveLoginError) throw interactiveLoginError
         if (smsHandlerP) await smsHandlerP
+        if (twoFaError) throw twoFaError
         return { health, twoFaSent }
       }
 
@@ -339,7 +462,10 @@ async function waitForReady (timeoutMs) {
       }
       await new Promise((r) => setTimeout(r, 2000))
     }
-    throw new Error(`container did not become ready within ${timeoutMs}ms`)
+    const logs = await getLogs().catch(() => '')
+    throw new Error(
+      `container did not become ready within ${timeoutMs}ms\n--- last logs ---\n${scrubSecrets(logs.slice(-2000))}`
+    )
   } finally {
     stopTail()
   }
@@ -387,7 +513,10 @@ const ctx = {
   finalHealth: 'unknown',
   twoFaSent: false,
   envFileWasPreExisting: false,
-  loginByRemember: false
+  loginByRemember: false,
+  secretValues: [],
+  interactiveCreds: { accountId: '', password: '' },
+  openApi: null
 }
 
 // Build (or reuse) the .env.e2e the compose files reference.
@@ -398,6 +527,17 @@ function prepareInputs () {
 
   if (useExistingEnvFile) {
     const map = parseEnvFile(readFileSync(ENV_FILE, 'utf8'))
+    ctx.interactiveCreds = {
+      accountId: map.FUTU_ACCOUNT_ID ?? process.env.FUTU_ACCOUNT_ID ?? '',
+      password: map.FUTU_ACCOUNT_PWD ?? process.env.FUTU_ACCOUNT_PWD ?? ''
+    }
+    ctx.secretValues = [
+      map.FUTU_ACCOUNT_ID,
+      map.FUTU_ACCOUNT_PWD_MD5,
+      map.FUTU_ACCOUNT_PWD,
+      ctx.interactiveCreds.accountId,
+      ctx.interactiveCreds.password
+    ].filter(Boolean)
     ctx.loginByRemember = parseBoolFlag(
       map.FUTU_OPEND_LOGIN_BY_REMEMBER ?? process.env.FUTU_OPEND_LOGIN_BY_REMEMBER,
       'FUTU_OPEND_LOGIN_BY_REMEMBER'
@@ -407,13 +547,18 @@ function prepareInputs () {
     )
   } else {
     const creds = readEnvCredentials()
+    ctx.interactiveCreds = {
+      accountId: creds.accountId ?? '',
+      password: creds.accountPwd ?? ''
+    }
+    ctx.secretValues = [creds.accountId, creds.accountPwdMd5, creds.accountPwd].filter(Boolean)
     ctx.loginByRemember = creds.loginByRemember
     const authSource = creds.loginByRemember
       ? 'FUTU_OPEND_LOGIN_BY_REMEMBER'
       : (creds.accountPwdMd5 ? 'FUTU_ACCOUNT_PWD_MD5' : 'FUTU_ACCOUNT_PWD')
     output.write(
       `[e2e] credentials from env: id length=${creds.accountId.length}, ` +
-      `auth source=${authSource}\n`
+      `auth source=${authSource}, baseImg=${BASE_IMG}\n`
     )
     writeEnvFile(creds)
   }
@@ -422,7 +567,7 @@ function prepareInputs () {
 // Bring the container up and block until OpenD has logged the post-login
 // WS-listener marker. Throws on container-exit / login-failure / timeout.
 async function setupContainer () {
-  output.write('[e2e] docker compose up -d --build…\n')
+  output.write(`[e2e] docker compose up -d --build (BASE_IMG=${BASE_IMG})…\n`)
   await composeUp({
     composeFile: COMPOSE_FILE,
     envFile: ENV_FILE,
@@ -513,7 +658,7 @@ describe('FutuOpenD container e2e', () => {
     })
   })
 
-  it('logs do not contain a login-failure marker', async () => {
+  it('logs do not contain a login-failure marker and confirm RSA is enabled', async () => {
     const logs = await getLogs()
     const failurePatterns = [
       /login\s*fail/i,
@@ -525,6 +670,11 @@ describe('FutuOpenD container e2e', () => {
     for (const re of failurePatterns) {
       assert.ok(!re.test(logs), `log matched failure pattern ${re}: ${logs.match(re)?.[0]}`)
     }
+    assert.match(
+      logs,
+      /(?:>>>\s*API启用RSA:\s*是|API RSA Enabled:\s*Yes)/i,
+      'expected OpenD logs to confirm RSA encryption is enabled'
+    )
   })
 
   it('WebSocket handshake completes with HTTP 101 Switching Protocols', async () => {
@@ -536,6 +686,79 @@ describe('FutuOpenD container e2e', () => {
     assert.match(response, /^HTTP\/1\.1 101 /, `expected 101 Switching Protocols, got: ${response.split('\r\n')[0]}`)
     assert.match(response, /Upgrade: WebSocket/i)
     assert.match(response, /Sec-WebSocket-Accept:/i)
+  })
+
+  it('OpenAPI InitConnect (RSA) and GetGlobalState (AES-CBC) succeed', async () => {
+    ctx.openApi = await probeOpenApi({
+      host: '127.0.0.1',
+      port: API_PORT,
+      rsaKeyPath: PEM_FILE
+    })
+
+    assert.equal(ctx.openApi.init.retType, RET_TYPE_SUCCEED)
+    assert.ok(ctx.openApi.init.s2c.serverVer > 0, `expected positive serverVer, got ${ctx.openApi.init.s2c.serverVer}`)
+    assert.ok(ctx.openApi.init.s2c.loginUserID, 'expected non-empty loginUserID')
+
+    assert.equal(ctx.openApi.globalState.retType, RET_TYPE_SUCCEED)
+    assert.equal(ctx.openApi.globalState.s2c?.qotLogined, true, 'expected qotLogined=true')
+    assert.equal(ctx.openApi.globalState.s2c?.trdLogined, true, 'expected trdLogined=true')
+  })
+
+  it('OpenAPI Trd_GetAccList returns simulated (paper-trade) account(s)', () => {
+    assert.ok(ctx.openApi, 'probeOpenApi must succeed before checking Trd_GetAccList')
+    assert.ok(Array.isArray(ctx.openApi.accList), 'expected accList array')
+    assert.ok(
+      ctx.openApi.simulateAccounts.length >= 1,
+      `expected at least 1 simulated paper-trade account, got ${ctx.openApi.simulateAccounts.length}`
+    )
+    for (const acc of ctx.openApi.simulateAccounts) {
+      assert.equal(acc.trdEnv ?? 0, TRD_ENV.SIMULATE)
+      assert.ok(
+        acc.accID !== undefined && acc.accID !== null && String(acc.accID) !== '',
+        'expected simulated account to have accID'
+      )
+    }
+  })
+
+  it('Futu Python SDK (OpenQuoteContext + OpenSecTradeContext) connects with RSA and queries paper-trade account', async (t) => {
+    const pyBin = process.env.E2E_PYTHON_BIN || 'python3'
+    const requirePy = parseBoolFlag(
+      process.env.E2E_REQUIRE_PYTHON_SDK,
+      'E2E_REQUIRE_PYTHON_SDK'
+    )
+
+    try {
+      await execFileP(pyBin, ['-c', 'import futu'], { timeout: 15_000 })
+    } catch (err) {
+      if (!requirePy) {
+        t.skip(`futu-api Python package not available under ${pyBin}`)
+        return
+      }
+      throw new Error(
+        `futu-api Python SDK is required (E2E_REQUIRE_PYTHON_SDK=true) under ${pyBin}: ${err.message}`
+      )
+    }
+
+    const { stdout } = await execFileP(
+      pyBin,
+      [
+        resolve(HERE, 'e2e_python_sdk.py'),
+        '--host', '127.0.0.1',
+        '--port', String(API_PORT),
+        '--rsa-key', PEM_FILE
+      ],
+      { timeout: 60_000, maxBuffer: 4 * 1024 * 1024 }
+    )
+
+    const summary = JSON.parse(stdout)
+    assert.equal(summary.ok, true)
+    assert.equal(summary.global_state?.qot_logined, true)
+    assert.equal(summary.global_state?.trd_logined, true)
+    assert.ok(summary.simulate_account_count >= 1, 'expected >= 1 simulated account via Python SDK')
+    assert.equal(summary.accinfo?.ok, true)
+    assert.ok(summary.accinfo?.rows >= 1, 'expected >= 1 accinfo row for simulated account')
+    assert.equal(summary.positions?.ok, true)
+    assert.equal(summary.orders?.ok, true)
   })
 
   it('container still up after API exercise', async () => {

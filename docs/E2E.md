@@ -1,34 +1,42 @@
-# Local end-to-end test
+# End-to-end test
 
-A `node:test` suite (`script/e2e.test.mjs`) that drives the published FutuOpenD container with **real credentials** and asserts the OpenAPI WebSocket layer is actually up. Local-only — credentials are passed in via env vars (`FUTU_ACCOUNT_PWD_MD5` preferred over the deprecated plaintext `FUTU_ACCOUNT_PWD`), not stored in the repo, not in CI.
+A `node:test` suite (`script/e2e.test.mjs`) that drives the FutuOpenD container with **real credentials** and verifies the full stack: container process health, TCP API + WebSocket readiness, zero-dependency OpenAPI binary protocol + paper-trade account discovery, and the official Futu Python SDK (`futu-api`).
+
+Runs both **locally** and in **GitHub Actions** (`.github/workflows/e2e.yml`) using a dedicated paper-trade-only Futu account via repository secrets (`FUTU_ACCOUNT_ID` and `FUTU_ACCOUNT_PWD_MD5`).
 
 ## Why
 
-The CI publish workflow's "validation" step (`.github/workflows/publish.yml:117`) accepts both exit code `0` _and_ `14` (login-failed) as a pass — it only checks that the binary starts. So today nothing in CI proves the image can log in, hash the password (`script/start.sh:6-8`), apply the XML template, mount the RSA key, or serve the OpenAPI port.
+The CI publish workflow's "validation" step (`.github/workflows/publish.yml:117`) accepts both exit code `0` _and_ `14` (login-failed) as a pass — it only checks that the binary starts. Without E2E tests, nothing proves the image can log in, hash the password (`script/start.sh`), apply the XML template, mount the RSA key, serve the OpenAPI + WebSocket ports, or talk to Futu client SDKs.
 
-This test fills that gap. It catches:
+This suite fills that gap. It catches:
 
 - Broken `start.sh` sed replacements
 - MD5 hashing regressions (`FUTU_ACCOUNT_PWD_MD5` was added in commit `bedcded`)
 - XML template drift
 - Upstream OpenD behavior changes after a version bump
-- RSA pem mount/permission issues
+- RSA pem mount/permission issues (`>>>API启用RSA: 否`)
 - WebSocket / port-mapping configuration mistakes
+- OpenAPI RSA + AES-128-CBC handshake, `GetGlobalState`, simulated (`TrdEnv_Simulate`) trading, and official `futu-api` Python SDK compatibility across both `ubuntu` and `centos` targets
 
-CI keeps its existing exit-code gate; this test complements it locally.
+CI publish builds keep their existing exit-code gate; `.github/workflows/e2e.yml` runs the full E2E suite on `workflow_dispatch`, pushes to `main`, and same-repo PRs (skipping docs-only changes and fork PRs).
 
 ## What it verifies
 
-| #   | Test (line in `script/e2e.test.mjs`)                                       | Signal                                                                                     |
-| --- | -------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
-| 1   | `container is up and not in a failed state` (`:386`)                       | `docker inspect` health is not `unhealthy`/`missing`                                       |
-| 2   | `FutuOpenD process is running inside the container` (`:393`)               | `pgrep FutuOpenD` succeeds                                                                 |
-| 3   | `TCP API port is reachable from the host` (`:397`)                         | `net.connect` to `127.0.0.1:11111`                                                         |
-| 4   | `logs do not contain a login-failure marker` (`:422`)                      | None of `login fail`, `密码错误`, `登录失败`, `verify code error` in `docker logs`         |
-| 5   | `WebSocket handshake completes with HTTP 101 Switching Protocols` (`:436`) | Raw HTTP upgrade against `127.0.0.1:33333` returns `HTTP/1.1 101` + `Sec-WebSocket-Accept` |
-| 6   | `container still up after API exercise`                                    | Health re-inspected post-handshake                                                         |
+| #   | Test (`script/e2e.test.mjs`)                                                             | Signal                                                                                                     |
+| --- | ---------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| 1   | `container is up and not in a failed state`                                              | `docker inspect` health is not `unhealthy`/`missing`                                                       |
+| 2   | `FutuOpenD process is running inside the container`                                      | `pgrep FutuOpenD` succeeds                                                                                 |
+| 3   | `TCP API port is reachable from the host`                                                | `net.connect` to `127.0.0.1:11111`                                                                         |
+| 4   | `logs do not contain a login-failure marker and confirm RSA is enabled`                  | No `login fail` / `密码错误` / `登录失败` / `verify code error`, plus `>>>API启用RSA: 是` in `docker logs` |
+| 5   | `WebSocket handshake completes with HTTP 101 Switching Protocols`                        | Raw HTTP upgrade against `127.0.0.1:33333` returns `HTTP/1.1 101` + `Sec-WebSocket-Accept`                 |
+| 6   | `OpenAPI InitConnect (RSA) and GetGlobalState (AES-CBC) succeed`                         | `script/lib/futu-client.mjs` completes encrypted `1001` + `1002` (`qotLogined` and `trdLogined` true)      |
+| 7   | `OpenAPI Trd_GetAccList returns simulated (paper-trade) account(s)`                      | `2001` returns at least one `TrdEnv_Simulate` (`0`) account                                                |
+| 8   | `Futu Python SDK (OpenQuoteContext + OpenSecTradeContext) connects with RSA and queries` | `script/e2e_python_sdk.py` passes `get_global_state`, `get_acc_list`, and read-only simulated queries      |
+| 9   | `container still up after API exercise`                                                  | Health re-inspected post-handshake                                                                         |
 
-All 6 are active. A protobuf round-trip via the `futu-api` SDK was prototyped but didn't pan out on Node 24 — the prototype lives at `script/lib/_pending/futu-probe.mjs` and is not wired into the suite. See [Future work](#future-work).
+Note on Test 8 (Python SDK): when `E2E_REQUIRE_PYTHON_SDK` is unset/false locally and `futu-api` is not installed under `E2E_PYTHON_BIN` (default `python3`), Test 8 skips cleanly so local Node-only runs keep working. In CI (`E2E_REQUIRE_PYTHON_SDK=true`), a missing Python SDK fails the test.
+
+A Node `futu-api` npm SDK prototype also remains parked at `script/lib/_pending/futu-probe.mjs` — see [Future work](#future-work).
 
 The "ready" gate before tests run waits for OpenD's log line `>>>WebSocket监听地址:`, which is only printed _after_ successful login (`script/e2e.test.mjs` `READY_MARKER_RE`).
 
@@ -42,17 +50,22 @@ e2e.test.mjs (before)
     ├── readEnvCredentials() ── FUTU_ACCOUNT_ID + FUTU_ACCOUNT_PWD_MD5 (preferred),
     │                             deprecated FUTU_ACCOUNT_PWD, or FUTU_OPEND_LOGIN_BY_REMEMBER=1
     │   └── writeEnvFile()       .env.e2e (mode 0600)
+    │                             • BASE_IMG (ubuntu | centos, default ubuntu)
     │                             • FUTU_ACCOUNT_ID / FUTU_ACCOUNT_PWD_MD5 or FUTU_OPEND_LOGIN_BY_REMEMBER=1
     │                             • LOCAL_RSA_FILE_PATH (host bind-mount)
     │                             • FUTU_OPEND_WEBSOCKET_PORT=33333 / FUTU_OPEND_WEBSOCKET_IP=0.0.0.0
     │                               (read by start.sh inside the container)
+    │                             • FUTU_OPEND_SIMULATE_TRADE=enable
     │                             • FUTU_OPEND_VER (sourced from opend_version.json's
     │                               stableVersion; consumed by compose build.args)
     ├── composeUp() ──────────── docker compose --build                          (script/lib/docker.mjs)
     │                             -f docker-compose.yaml --env-file .env.e2e
-    └── waitForReady()           tail logs → gate on >>>WebSocket监听地址 / fail-fast on >>>登录失败
+    │                             target: final-${BASE_IMG:-ubuntu}-target
+    └── waitForReady()           tail logs → drive interactive telnet login (10.10+/10.12+)
+                                 → gate on >>>WebSocket监听地址 / fail-fast on >>>登录失败
+                                 (in CI / E2E_FAIL_ON_2FA=1, also fail-fast on SMS 2FA or CAPTCHA)
 
-it() × 6
+it() × 9 (Docker + WS + Node OpenAPI TCP client + Python futu-api SDK)
 
 after → fullCleanup() → composeDown [-v unless login_by_remember] [+ rm .env.e2e if generated]
 ```
@@ -62,7 +75,7 @@ A single compose file (`docker-compose.yaml`) is used. Container env values come
 ## Prerequisites (one-time)
 
 1. **Docker daemon running.**
-2. **`FUTU_ACCOUNT_ID` plus `FUTU_ACCOUNT_PWD_MD5` (preferred), the deprecated `FUTU_ACCOUNT_PWD`, or `FUTU_OPEND_LOGIN_BY_REMEMBER=1` env vars set** in the shell that runs `npm run test:e2e`. When `FUTU_OPEND_LOGIN_BY_REMEMBER=1` is set (and `RememberAccList.dat` is already cached in `futu-opend-data`), password env vars are optional and cleanup runs `docker compose down --remove-orphans` without `-v` so the remembered session persists. The test reads them directly from `process.env` and writes the generated `.env.e2e` itself. Source them however you like — 1Password CLI, password manager, manual export. With the `op` CLI:
+2. **`FUTU_ACCOUNT_ID`, `FUTU_ACCOUNT_PWD_MD5`, and `FUTU_ACCOUNT_PWD` (or `FUTU_OPEND_LOGIN_BY_REMEMBER=1` with cached `futu-opend-data`) set** in the shell that runs `npm run test:e2e`. Because FutuOpenD 10.10+/10.12+ ignores XML `<login_account>`/`<login_pwd_md5>` and prompts interactively (`请输入账号` / `Please enter account` → `请输入密码` / `Please enter password` → remember Y/N), `e2e.test.mjs` keeps `FUTU_ACCOUNT_PWD` in Node process memory solely to answer the telnet password prompt (port `22222`) — it is never written to `.env.e2e` or injected into the container environment when `FUTU_ACCOUNT_PWD_MD5` is present, and is scrubbed from diagnostic log tails. When `FUTU_OPEND_LOGIN_BY_REMEMBER=1` is set (and `RememberAccList.dat` is already cached in `futu-opend-data`), password env vars are optional and cleanup runs `docker compose down --remove-orphans` without `-v` so the remembered session persists. Source creds however you like — 1Password CLI, `.env`, or manual export. With the `op` CLI:
 
    ```bash
    export FUTU_ACCOUNT_ID=$(op read "op://<vault>/<item>/username")
@@ -110,7 +123,20 @@ npm run test:e2e
 echo 123456 > /tmp/futu-sms-code
 ```
 
-Expected outcome on a healthy run: **6 passing**, ~30–60s total once the image is cached locally.
+Expected outcome on a healthy run: **9 passing** (or 8 passing + 1 skipped if `futu-api` is not installed locally), ~30–60s total once the image is cached locally.
+
+To include the official Futu Python SDK test locally:
+
+```bash
+pip install -r script/requirements-e2e.txt
+E2E_REQUIRE_PYTHON_SDK=1 npm run test:e2e
+```
+
+To target CentOS locally instead of Ubuntu:
+
+```bash
+BASE_IMG=centos npm run test:e2e
+```
 
 ### Pre-populating `.env.e2e`
 
@@ -137,26 +163,37 @@ Write it with mode `0600`. The test will leave a pre-populated `.env.e2e` alone 
 
 ## 2FA / SMS handling
 
-OpenD requires an SMS verification code on first login from a new device, and Futu's "device whitelist" can wear off — be ready for it on most fresh runs.
+OpenD may require an SMS verification code or picture CAPTCHA on first login from a new device, and Futu's "device whitelist" can wear off.
 
-The test detects the prompt by tailing `docker logs` for any of: `input_phone_verify_code`, `verify code`, `短信验证码`, `手机验证码` (`script/e2e.test.mjs:67`). It then routes the user response one of two ways:
+- **Non-interactive CI (`CI=true` or `E2E_FAIL_ON_2FA=1`)**: `waitForReady()` fails fast immediately if OpenD emits either an SMS 2FA or picture CAPTCHA prompt, avoiding a 5-minute hang on an ephemeral GitHub-hosted runner.
+- **Interactive / local runs**: the test detects the SMS prompt by tailing `docker logs` for any of: `input_phone_verify_code`, `verify code`, `短信验证码`, `手机验证码` (`script/e2e.test.mjs`). It then routes the user response one of two ways:
 
 - **TTY (`input.isTTY` true)**: standard `readline` prompt.
-- **Non-TTY (Claude Code agent, CI runner, dmux pane)**: prints a banner and polls `/tmp/futu-sms-code`. Operator writes the digits to that file (`echo 123456 > /tmp/futu-sms-code`); the test consumes and `unlink`s it (`script/e2e.test.mjs:128-154`).
+- **Non-TTY (agent runner, dmux pane)**: prints a banner and polls `/tmp/futu-sms-code`. Operator writes the digits to that file (`echo 123456 > /tmp/futu-sms-code`); the test consumes and `unlink`s it (`script/e2e.test.mjs`).
 
 Either way, the code is **delivered to OpenD via telnet on port 22222** with `\r\n` line termination (`script/lib/docker.mjs` `sendTelnetCommand`). `docker attach` to PID 1 silently drops input on this image — telnet is the documented automation entrypoint per the README's "Method 2: telnet" section.
 
 The 5-minute file-drop timeout is enough for a normal SMS round-trip; the overall `npm run test:e2e` timeout is 10 minutes.
 
+## GitHub Actions CI (`.github/workflows/e2e.yml`)
+
+- **Secrets**: `FUTU_ACCOUNT_ID`, `FUTU_ACCOUNT_PWD_MD5`, and `FUTU_ACCOUNT_PWD` repository secrets (dedicated paper-trade-only account; `FUTU_ACCOUNT_PWD` is used in runner memory to answer OpenD 10.12+'s interactive telnet login prompt and masked by GitHub Actions).
+- **Triggers**: `workflow_dispatch` (input `base_img`: `all` / `ubuntu` / `centos`), `push` on `main`, and `pull_request` on `main`.
+- **Fork PR safety**: `unit-tests` (Node + Python unit tests) runs on all PRs without secrets. The `e2e` job skips fork PRs and docs-only changes.
+- **Rate-limit / session guard**: workflow-level `concurrency: { group: futu-opend-e2e, cancel-in-progress: false }` and `strategy: { max-parallel: 1, fail-fast: true }` execute `ubuntu` and `centos` sequentially so concurrent logins never kick sessions or trigger Futu's 30-minute rate limit.
+
 ## Module reference
 
 | File                                 | Role                                                                                                                                                                                                                                                                                                                                                                            |
 | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `script/e2e.test.mjs`                | The `node:test` suite + `before/after` orchestration. Holds `waitForReady`, `wsHandshake`, `tcpProbe`, and the SMS handlers. Reads `FUTU_ACCOUNT_ID` plus `FUTU_ACCOUNT_PWD_MD5` (preferred) or the deprecated `FUTU_ACCOUNT_PWD` from env.                                                                                                                                     |
+| `script/e2e.test.mjs`                | The `node:test` suite + `before/after` orchestration. Holds `waitForReady`, `wsHandshake`, `tcpProbe`, OpenAPI + Python SDK checks, and interactive/SMS telnet handlers.                                                                                                                                                                                                        |
+| `script/lib/futu-client.mjs`         | Zero-dependency ESM Futu OpenAPI TCP client (`InitConnect` RSA PKCS#1 v1.5 + `GetGlobalState` / `Trd_GetAccList` AES-128-CBC over JSON framing).                                                                                                                                                                                                                                |
+| `script/e2e_python_sdk.py`           | Official Futu Python SDK (`futu-api`) RSA + paper-trade probe (`OpenQuoteContext` + `OpenSecTradeContext`).                                                                                                                                                                                                                                                                     |
+| `script/requirements-e2e.txt`        | Python dependency manifest (`futu-api`) for CI and local SDK testing.                                                                                                                                                                                                                                                                                                           |
 | `script/start.sh`                    | Runs inside the container. Sed-substitutes the XML config; if `FUTU_OPEND_WEBSOCKET_PORT` is set, also uncomments `<websocket_port>` / `<websocket_ip>` to enable the WS listener.                                                                                                                                                                                              |
-| `script/lib/docker.mjs`              | `composeUp`/`composeDown`, `inspectHealth`/`inspectExitCode`, `getLogs`, `pgrepFutuOpend`, `tailLogs(container, onLine)`, and `sendTelnetCommand(line)`.                                                                                                                                                                                                                        |
-| `script/lib/_pending/futu-probe.mjs` | **Not active.** Stub for the future SDK round-trip experiment — references the `futu-api` npm package, which is intentionally not in `package.json`. See [Future work](#future-work).                                                                                                                                                                                           |
-| `docker-compose.yaml`                | Single compose file. `network_mode: host` + `build.network: host` baked in; container env via `${VAR}` interpolation from `--env-file`.                                                                                                                                                                                                                                         |
+| `script/lib/docker.mjs`              | `composeUp`/`composeDown`, `inspectHealth`/`inspectExitCode`, `getLogs`, `pgrepFutuOpend`, `tailLogs(container, onLine)`, `sendTelnetCommand(line)`, and `driveInteractiveTelnetLogin(...)`.                                                                                                                                                                                    |
+| `script/lib/_pending/futu-probe.mjs` | **Not active.** Stub for the future Node `futu-api` SDK round-trip experiment — references the `futu-api` npm package, which is intentionally not in `package.json`. See [Future work](#future-work).                                                                                                                                                                           |
+| `docker-compose.yaml`                | Single compose file. `network_mode: host` + `build.network: host` baked in; `build.target: final-${BASE_IMG:-ubuntu}-target`; container env via `${VAR}` interpolation from `--env-file`.                                                                                                                                                                                       |
 | `package.json` (`test:e2e` script)   | `node --test --test-timeout=600000 script/e2e.test.mjs`                                                                                                                                                                                                                                                                                                                         |
 | `script/e2e.k8s.test.mjs`            | Sibling harness for the [`k8s/`](../k8s/README.md) reference deployment. Two backends via `K8S_E2E_BACKEND`: `kind` (manifest-only — durable log signals, no live login) and `existing` (full e2e against the user's current `kubectl` context). The docker-compose harness is the canonical "FutuOpenD really logs in" test; the k8s harness is the manifest-equivalence test. |
 | `script/lib/k8s.mjs`                 | `kind`/`kubectl`/port-forward helpers used by the k8s harness — `createKindCluster`, `kindLoadImage`, `tailKubectlLogs`, `startPortForward`, etc.                                                                                                                                                                                                                               |
@@ -211,13 +248,13 @@ The active suite asserts the WS upgrade returns HTTP 101 — that's enough to pr
 
 ## Operational notes
 
-- The test is **local-only**. CI keeps its existing exit-code gate (`.github/workflows/publish.yml`).
-- Each successful run consumes one Futu login session. The whitelisted-device window is short — expect SMS prompts on most fresh runs.
-- Cleanup runs in `after` and on `SIGINT`/`SIGTERM` (`script/e2e.test.mjs:363-373`); `Ctrl+C` mid-run won't leave a stray container or temp files. Pre-populated `.env.e2e` files are preserved (only generated ones get unlinked — see `ctx.envFileWasPreExisting`).
+- The E2E suite runs both **locally** (`npm run test:e2e`) and in **GitHub Actions** (`.github/workflows/e2e.yml`) using the dedicated paper-trade account secrets.
+- Each successful run consumes one Futu login session; CI runs `ubuntu` and `centos` sequentially (`max-parallel: 1`) under a single `futu-opend-e2e` concurrency group to avoid concurrent session kicks.
+- Cleanup runs in `after` and on `SIGINT`/`SIGTERM` (`script/e2e.test.mjs`); `Ctrl+C` mid-run won't leave a stray container or temp files. Pre-populated `.env.e2e` files are preserved (only generated ones get unlinked — see `ctx.envFileWasPreExisting`).
 
 ## Future work
 
-- [ ] Re-activate the SDK round-trip test (`script/lib/_pending/futu-probe.mjs` → frame-format debugging or hand-rolled protobuf).
+- [ ] Re-activate the Node `futu-api` npm SDK round-trip test (`script/lib/_pending/futu-probe.mjs` → frame-format debugging or hand-rolled protobuf).
 - [ ] Bump the runtime stage off Ubuntu 18.04. The build stage is already on jammy (commit `b6ac476`), but the final image stays bionic for FutuOpenD-binary compatibility. Test that the binary still runs on a newer libc base (jammy / debian:12).
-- [ ] Fix the in-container healthcheck so test 1 and 6 can assert `=healthy` instead of `≠unhealthy`.
-- [ ] Optional CI integration via 1Password service-account token (deferred from the original scope — service accounts can't read personal vaults, so this needs a shared-vault migration first).
+- [ ] Fix the in-container healthcheck so tests 1 and 9 can assert `=healthy` instead of `≠unhealthy`.
+- [x] GitHub Actions CI E2E integration using repository secrets (`FUTU_ACCOUNT_ID`, `FUTU_ACCOUNT_PWD_MD5`) and paper-trade verification (`.github/workflows/e2e.yml`).
