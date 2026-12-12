@@ -174,17 +174,38 @@ Copy the tracked `.env.example` template to `.env`, then edit it (auto-loaded by
 cp .env.example .env
 ```
 
-| Environment Variable      | Description                                                                                                                                                      |
-| ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| FUTU_ACCOUNT_ID           | Futu account ID                                                                                                                                                  |
-| FUTU_ACCOUNT_PWD_MD5      | **Preferred.** Futu account password MD5 hash. Compute with `echo -n '<pwd>' \| md5sum \| awk '{print $1}'`.                                                     |
-| FUTU_ACCOUNT_PWD          | **Deprecated.** Plaintext password — hashed at runtime by `start.sh`; ignored if `FUTU_ACCOUNT_PWD_MD5` is set. Triggers a stderr deprecation warning when used. |
-| FUTU_OPEND_IP             | OpenD bind address inside the container (default: `0.0.0.0`)                                                                                                     |
-| FUTU_OPEND_PORT           | Futu OpenD API Port in container (default: 11111)                                                                                                                |
-| FUTU_OPEND_TELNET_PORT    | Futu OpenD Telnet Port (default: 22222)                                                                                                                          |
-| FUTU_OPEND_WEBSOCKET_PORT | Enable WebSocket listener on this port (default: disabled).                                                                                                      |
-| FUTU_OPEND_WEBSOCKET_IP   | WebSocket bind address (default: 0.0.0.0 when FUTU_OPEND_WEBSOCKET_PORT is set, else not applied)                                                                |
-| FUTU_OPEND_VER            | OpenD version to build (compose `build.args`). Defaulted in `.env.example`; mirrors `opend_version.json`.                                                        |
+| Environment Variable                  | Description                                                                                                                                                      |
+| ------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| FUTU_ACCOUNT_ID                       | Futu account ID                                                                                                                                                  |
+| FUTU_ACCOUNT_PWD_MD5                  | **Preferred.** Futu account password MD5 hash. Compute with `echo -n '<pwd>' \| md5sum \| awk '{print $1}'`.                                                     |
+| FUTU_ACCOUNT_PWD                      | **Deprecated.** Plaintext password — hashed at runtime by `start.sh`; ignored if `FUTU_ACCOUNT_PWD_MD5` is set. Triggers a stderr deprecation warning when used. |
+| FUTU_OPEND_LOGIN_BY_REMEMBER          | Enable remembered-password login (`1`/`true`/`yes`/`on`, default `0`). Passes `-login_account` + `-login_by_remember=1`, ignores password vars.                  |
+| FUTU_OPEND_LOGIN_REGION               | Priority connection point region: `hk`, `gz`, `sh`, `us`, or `sg` (unset: auto)                                                                                  |
+| FUTU_OPEND_AREA_CODE                  | Phone-number login country code (digits only, e.g. `852`)                                                                                                        |
+| FUTU_OPEND_IP                         | OpenD bind address inside the container (default: `0.0.0.0`)                                                                                                     |
+| FUTU_OPEND_PORT                       | Futu OpenD API Port in container (default: `11111`)                                                                                                              |
+| FUTU_OPEND_TELNET_PORT                | Futu OpenD Telnet Port (default: `22222`; set empty to disable)                                                                                                  |
+| FUTU_OPEND_RSA_FILE_PATH              | Path inside the container to the RSA private key (default: `/.futu/futu.pem`)                                                                                    |
+| FUTU_OPEND_LANG                       | OpenD output/log language: `en` or `chs` (default from XML: `chs`)                                                                                               |
+| FUTU_OPEND_LOG_LEVEL                  | Log verbosity: `no`, `debug`, `info`, `warning`, `error`, or `fatal` (default from XML: `info`)                                                                  |
+| FUTU_OPEND_LOG_PATH                   | Custom OpenD log directory inside the container                                                                                                                  |
+| FUTU_OPEND_NO_MONITOR                 | Disable OpenD's internal monitor daemon (`1`/`true` runs single process; default `0`)                                                                            |
+| FUTU_OPEND_SIMULATE_TRADE             | Paper/simulated trading support: `enable` or `disable`                                                                                                           |
+| FUTU_OPEND_PUSH_PROTO_TYPE            | API push payload format: `0` (protobuf) or `1` (json)                                                                                                            |
+| FUTU_OPEND_QOT_PUSH_FREQUENCY         | Quote push frequency cap in milliseconds (positive integer; unset: unlimited)                                                                                    |
+| FUTU_OPEND_PRICE_REMINDER_PUSH        | Receive price reminder pushes (`0`/`1` or `false`/`true`, default from XML: `1`)                                                                                 |
+| FUTU_OPEND_AUTO_HOLD_QUOTE_RIGHT      | Auto-reclaim quote permission after kick (`0`/`1` or `false`/`true`, default from XML: `1`)                                                                      |
+| FUTU_OPEND_FUTURE_TRADE_API_TIME_ZONE | Futures trade API time zone (`UTC`, `UTC+1`..`UTC+12`, `UTC-11`..`UTC-1`; default from XML: `UTC+8`)                                                             |
+| FUTU_OPEND_PDT_PROTECTION             | Futu US Pattern Day Trade protection (`0`/`1` or `false`/`true`, default from XML: `1`)                                                                          |
+| FUTU_OPEND_DTCALL_CONFIRMATION        | Futu US Day-Trading Call warning (`0`/`1` or `false`/`true`, default from XML: `1`)                                                                              |
+| FUTU_OPEND_WEBSOCKET_PORT             | Enable WebSocket listener on this port (default: disabled).                                                                                                      |
+| FUTU_OPEND_WEBSOCKET_IP               | WebSocket bind address (default: `0.0.0.0` when `FUTU_OPEND_WEBSOCKET_PORT` is set, else not applied)                                                            |
+| FUTU_OPEND_WEBSOCKET_KEY_MD5          | 32-char hex MD5 key for trusted WebSocket connections (written into XML, never passed on CLI argv)                                                               |
+| FUTU_OPEND_WEBSOCKET_PRIVATE_KEY      | WebSocket TLS private key path inside container (must be paired with `FUTU_OPEND_WEBSOCKET_CERT`)                                                                |
+| FUTU_OPEND_WEBSOCKET_CERT             | WebSocket TLS certificate path inside container (must be paired with `FUTU_OPEND_WEBSOCKET_PRIVATE_KEY`)                                                         |
+| FUTU_OPEND_VER                        | OpenD version to build (compose `build.args`). Defaulted in `.env.example`; mirrors `opend_version.json`.                                                        |
+
+**Notes on CLI mapping**: `start.sh` strictly validates every variable above before launching `FutuOpenD` and fails fast on invalid values (including unpaired WebSocket TLS key/cert paths). `-console` is intentionally omitted because `-console=0` daemonizes and causes PID 1 to exit or suppresses container logs.
 
 > **Note**: the compose file uses `network_mode: host` (and `build.network: host`) so the container shares the host's network stack. No `ports:` mapping is needed; OpenD's listeners bind directly on the host. This avoids docker-bridge connectivity issues we hit with Futu's auth servers.
 
@@ -239,6 +260,28 @@ Wipe when:
 - Switching to a different `FUTU_ACCOUNT_ID`.
 - After upgrading FutuOpenD across major versions.
 - Diagnosing login loops that don't respond to credential rotation.
+
+### Remembered-password login (`FUTU_OPEND_LOGIN_BY_REMEMBER`)
+
+Set `FUTU_OPEND_LOGIN_BY_REMEMBER=1` (also accepts `true`/`yes`/`on`; falsy: `0`/`false`/`no`/`off`) to log in using a previously remembered password cached in the `futu-opend-data` volume (`/home/futu/.com.futunn.FutuOpenD/F3CNN/LoginInfo/RememberAccList.dat`).
+
+When enabled, `start.sh` requires `FUTU_ACCOUNT_ID`, comments out `<login_pwd_md5>` in `FutuOpenD.xml` (ignoring `FUTU_ACCOUNT_PWD_MD5` / `FUTU_ACCOUNT_PWD` with an `INFO:` note), and launches `FutuOpenD` with `-login_account=<FUTU_ACCOUNT_ID> -login_by_remember=1`.
+
+> **FutuOpenD 10.10+ / 10.12+ note**: Newer OpenD releases ignore XML `<login_account>` and `<login_pwd_md5>` in CLI mode. Bootstrap `RememberAccList.dat` once via an interactive console login (`docker attach` / interactive prompt, answering `Y` to remember the password and completing 2FA), then restart with `FUTU_OPEND_LOGIN_BY_REMEMBER=1` and the same `futu-opend-data` volume. Wiping the volume (`down -v`) also deletes `RememberAccList.dat`.
+
+```bash
+# docker compose (.env): set FUTU_ACCOUNT_ID and FUTU_OPEND_LOGIN_BY_REMEMBER=1 (password vars optional)
+docker compose up -d
+
+# bare docker run:
+docker run -d --name futu-opend --network host \
+  -e FUTU_ACCOUNT_ID=<your_account_id> \
+  -e FUTU_OPEND_LOGIN_BY_REMEMBER=1 \
+  -e FUTU_OPEND_IP=0.0.0.0 \
+  -v "$(pwd)/futu.pem:/.futu/futu.pem" \
+  -v futu-opend-data:/home/futu/.com.futunn.FutuOpenD \
+  ghcr.io/manhinhang/futu-opend-docker:ubuntu-stable
+```
 
 ### Healthcheck
 
@@ -318,6 +361,7 @@ If the container fails to start:
 2. **Environment variables**: Verify `FUTU_ACCOUNT_ID` and either `FUTU_ACCOUNT_PWD_MD5` (preferred) or the deprecated `FUTU_ACCOUNT_PWD` are set
 3. **Verification required**: First run may require verification codes
 4. **Stale session state**: if you've changed accounts or upgraded OpenD across major versions, wipe the data volume — see [Login session persistence](#login-session-persistence).
+5. **Remembered password missing** (`Unable to find remembered password` / `找不到记住密码信息`, exit `14`): `FUTU_OPEND_LOGIN_BY_REMEMBER=1` was set before `RememberAccList.dat` was saved for `FUTU_ACCOUNT_ID` in `futu-opend-data` (or the volume was wiped). Bootstrap an interactive login with remember enabled first.
 
 ### Verification codes
 

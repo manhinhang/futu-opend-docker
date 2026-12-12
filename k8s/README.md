@@ -73,8 +73,18 @@ kubectl -n futu-opend rollout status deployment/futu-opend --timeout=300s
 kubectl -n futu-opend logs -f deployment/futu-opend
 ```
 
-To enable WebSocket on port `33333`, uncomment the two `FUTU_OPEND_WEBSOCKET_*`
-env entries in `deployment.yaml` before applying.
+To enable WebSocket on port `33333`, uncomment the `FUTU_OPEND_WEBSOCKET_*`
+env entries in `deployment.yaml` before applying. Optional `FUTU_OPEND_*` CLI
+overrides (such as `FUTU_OPEND_LOGIN_REGION`, `FUTU_OPEND_LANG`,
+`FUTU_OPEND_LOG_LEVEL`, `FUTU_OPEND_NO_MONITOR`, `FUTU_OPEND_SIMULATE_TRADE`,
+and `FUTU_OPEND_FUTURE_TRADE_API_TIME_ZONE`) are also listed as commented
+entries in `deployment.yaml` (use the `FUTU_OPEND_WEBSOCKET_KEY_MD5`
+`secretKeyRef` entry when enabling WebSocket key auth).
+
+To use remembered-password login after bootstrapping `RememberAccList.dat` on
+the `futu-opend-data` PVC, uncomment `FUTU_OPEND_LOGIN_BY_REMEMBER: "1"` in
+`deployment.yaml`; once cached, `FUTU_ACCOUNT_PWD_MD5` / `FUTU_ACCOUNT_PWD` can
+be omitted from the `futu-credentials` Secret.
 
 `FUTU_ACCOUNT_PWD` (plaintext) is still accepted as a legacy fallback —
 pass `--from-literal=FUTU_ACCOUNT_PWD=<your-password>` instead of the
@@ -271,10 +281,12 @@ manifest-equivalence test.
 
 ```bash
 # Common to both backends
-openssl genrsa -out futu.pem 1024 && chmod 0644 futu.pem
+openssl genrsa -out futu.pem 1024 && chmod 0644 futu.pem  # or export LOCAL_RSA_FILE_PATH=/path/to/futu.pem
 export FUTU_ACCOUNT_ID=$(op read "op://<vault>/<item>/username")
 # Preferred: MD5 hash so plaintext never enters the shell or the cluster.
 export FUTU_ACCOUNT_PWD_MD5=$(op read "op://<vault>/<item>/password" | tr -d '\n' | md5sum | awk '{print $1}')
+# Or, when RememberAccList.dat is already on the PVC:
+# export FUTU_OPEND_LOGIN_BY_REMEMBER=1
 # Legacy fallback (deprecated; the harness still accepts it):
 # export FUTU_ACCOUNT_PWD=$(op read "op://<vault>/<item>/password")
 # (or pre-populate .env.e2e)

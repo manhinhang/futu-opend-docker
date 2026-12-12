@@ -24,13 +24,16 @@ export async function composeUp ({ composeFile, envFile, projectDir }) {
   ], { cwd: projectDir, maxBuffer: 16 * 1024 * 1024 })
 }
 
-export async function composeDown ({ composeFile, envFile, projectDir }) {
+export async function composeDown ({ composeFile, envFile, projectDir, removeVolumes = true }) {
   // Propagate errors so callers can surface them (e.g. via debug logging).
   // Callers that want best-effort cleanup should wrap in try/catch.
-  await execFileP('docker', [
+  const args = [
     'compose', '-f', composeFile, '--env-file', envFile,
-    'down', '-v', '--remove-orphans'
-  ], { cwd: projectDir, maxBuffer: 16 * 1024 * 1024 })
+    'down'
+  ]
+  if (removeVolumes) args.push('-v')
+  args.push('--remove-orphans')
+  await execFileP('docker', args, { cwd: projectDir, maxBuffer: 16 * 1024 * 1024 })
 }
 
 export async function inspectHealth (container = CONTAINER_NAME) {

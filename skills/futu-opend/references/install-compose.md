@@ -14,8 +14,12 @@ Use this when the cwd is a clone of `futu-opend-docker`. Mirrors
 
    Edit `.env` with the `Edit` tool — never `echo` plaintext into the file
    (it lands in shell history). Fill `FUTU_ACCOUNT_ID` and `FUTU_ACCOUNT_PWD_MD5`
-   (32 hex chars; computed in SKILL.md step 4). Leave `FUTU_OPEND_VER` at
-   the value the template ships — it mirrors `opend_version.json`.
+   (32 hex chars; computed in SKILL.md step 4) — or set `FUTU_OPEND_LOGIN_BY_REMEMBER=1`
+   when `RememberAccList.dat` is already cached in `futu-opend-data`. Leave
+   `FUTU_OPEND_VER` at the value the template ships — it mirrors
+   `opend_version.json`. Optionally uncomment any `FUTU_OPEND_*` CLI
+   overrides listed in `.env.example` (e.g. `FUTU_OPEND_LOGIN_REGION`,
+   `FUTU_OPEND_LANG`, `FUTU_OPEND_NO_MONITOR`).
 
 2. **Place `futu.pem` at `./futu.pem`** with mode `0644`. The compose file
    bind-mounts `$LOCAL_RSA_FILE_PATH` (default `./futu.pem`) into
@@ -44,11 +48,12 @@ Use this when the cwd is a clone of `futu-opend-docker`. Mirrors
 ## Persistent login session
 
 The named volume `futu-opend-data` (declared at `docker-compose.yaml:53-54`)
-caches the device-whitelist token and CAPTCHA PNG. SMS is only required
-when this volume is empty.
+caches the device-whitelist token, `RememberAccList.dat` (when using
+remembered-password login), and CAPTCHA PNG. SMS is only required when
+this volume is empty.
 
-- `docker compose down` — keeps the volume; next `up` skips SMS.
-- `docker compose down -v` — wipes the volume; next `up` requires SMS.
+- `docker compose down` — keeps the volume; next `up` skips SMS (and preserves `RememberAccList.dat`).
+- `docker compose down -v` — wipes the volume; next `up` requires SMS (and clears `RememberAccList.dat`).
 
 **Pre-PR-65 caveat**: images built before PR #65 leave the mount point
 root-owned. If you adopted the volume against an older image and now hit

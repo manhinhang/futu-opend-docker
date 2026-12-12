@@ -132,7 +132,9 @@ kubectl delete -k k8s/
 ## Wipe session — forces fresh SMS on next start
 
 **Always confirm with the user first.** This costs a fresh SMS code and
-deletes the captcha / device-whitelist cache.
+deletes the captcha / device-whitelist cache and `RememberAccList.dat`
+(if using `FUTU_OPEND_LOGIN_BY_REMEMBER=1`, you will need a fresh interactive
+login to re-create `RememberAccList.dat`).
 
 ```bash
 # compose:

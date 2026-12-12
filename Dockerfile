@@ -53,6 +53,7 @@ ENV FUTU_OPEND_RSA_FILE_PATH=/.futu/futu.pem
 ENV FUTU_OPEND_IP=127.0.0.1
 ENV FUTU_OPEND_PORT=11111
 ENV FUTU_OPEND_TELNET_PORT=22222
+ENV FUTU_OPEND_LOGIN_BY_REMEMBER=0
 
 # Create non-root user and necessary directories
 # /home/futu/.com.futunn.FutuOpenD is FutuOpenD's runtime state dir; pre-creating it
@@ -88,6 +89,7 @@ ENV FUTU_OPEND_RSA_FILE_PATH=/.futu/futu.pem
 ENV FUTU_OPEND_IP=127.0.0.1
 ENV FUTU_OPEND_PORT=11111
 ENV FUTU_OPEND_TELNET_PORT=22222
+ENV FUTU_OPEND_LOGIN_BY_REMEMBER=0
 
 # Create non-root user and necessary directories
 # /home/futu/.com.futunn.FutuOpenD is FutuOpenD's runtime state dir; pre-creating it

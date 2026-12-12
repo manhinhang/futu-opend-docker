@@ -42,7 +42,9 @@ import {
 const HERE = dirname(fileURLToPath(import.meta.url))
 const PROJECT_DIR = resolve(HERE, '..')
 const ENV_FILE = resolve(PROJECT_DIR, '.env.e2e')
-const PEM_FILE = resolve(PROJECT_DIR, 'futu.pem')
+const PEM_FILE = process.env.LOCAL_RSA_FILE_PATH
+  ? resolve(process.env.LOCAL_RSA_FILE_PATH)
+  : resolve(PROJECT_DIR, 'futu.pem')
 const COMPOSE_FILE = resolve(PROJECT_DIR, 'docker-compose.yaml')
 const OPEND_VERSION_FILE = resolve(PROJECT_DIR, 'opend_version.json')
 
@@ -96,7 +98,33 @@ function preflight ({ skipEnvCredCheck = false } = {}) {
   if (!skipEnvCredCheck) assertEnvCredentials()
 }
 
+function parseBoolFlag (raw, name) {
+  const norm = (raw ?? '').trim().toLowerCase()
+  if (['', '0', 'false', 'no', 'off'].includes(norm)) return false
+  if (['1', 'true', 'yes', 'on'].includes(norm)) return true
+  throw new Error(`Invalid ${name} value "${raw}" (expected 1/true/yes/on or 0/false/no/off)`)
+}
+
+function parseEnvFile (text) {
+  const map = {}
+  for (const raw of text.split('\n')) {
+    const line = raw.trim()
+    if (!line || line.startsWith('#')) continue
+    const m = line.match(/^([A-Z_][A-Z0-9_]*)=(.*)$/)
+    if (!m) continue
+    let value = m[2]
+    const quoted = value.match(/^(['"])(.*)\1$/)
+    if (quoted) value = quoted[2]
+    map[m[1]] = value
+  }
+  return map
+}
+
 function assertEnvCredentials () {
+  const loginByRemember = parseBoolFlag(
+    process.env.FUTU_OPEND_LOGIN_BY_REMEMBER,
+    'FUTU_OPEND_LOGIN_BY_REMEMBER'
+  )
   if (!process.env.FUTU_ACCOUNT_ID) {
     throw new Error(
       'Missing env var: FUTU_ACCOUNT_ID. ' +
@@ -104,10 +132,10 @@ function assertEnvCredentials () {
       '  export FUTU_ACCOUNT_ID=$(op read "op://<vault>/<item>/username")'
     )
   }
-  if (!process.env.FUTU_ACCOUNT_PWD_MD5 && !process.env.FUTU_ACCOUNT_PWD) {
+  if (!loginByRemember && !process.env.FUTU_ACCOUNT_PWD_MD5 && !process.env.FUTU_ACCOUNT_PWD) {
     throw new Error(
       'Missing password env var. Set FUTU_ACCOUNT_PWD_MD5 (preferred) or ' +
-      'the deprecated FUTU_ACCOUNT_PWD, e.g.:\n' +
+      'the deprecated FUTU_ACCOUNT_PWD, or enable FUTU_OPEND_LOGIN_BY_REMEMBER=1, e.g.:\n' +
       '  export FUTU_ACCOUNT_PWD_MD5=$(op read "op://<vault>/<item>/password" | tr -d "\\n" | md5sum | awk \'{print $1}\')\n' +
       'Or pre-populate .env.e2e (see docs/E2E.md).'
     )
@@ -128,7 +156,11 @@ function readEnvCredentials () {
   return {
     accountId: process.env.FUTU_ACCOUNT_ID,
     accountPwdMd5: process.env.FUTU_ACCOUNT_PWD_MD5,
-    accountPwd: process.env.FUTU_ACCOUNT_PWD
+    accountPwd: process.env.FUTU_ACCOUNT_PWD,
+    loginByRemember: parseBoolFlag(
+      process.env.FUTU_OPEND_LOGIN_BY_REMEMBER,
+      'FUTU_OPEND_LOGIN_BY_REMEMBER'
+    )
   }
 }
 
@@ -140,7 +172,7 @@ function readStableOpendVersion () {
   return raw.stableVersion
 }
 
-function writeEnvFile ({ accountId, accountPwdMd5, accountPwd }) {
+function writeEnvFile ({ accountId, accountPwdMd5, accountPwd, loginByRemember }) {
   // Quote values to survive special chars (compose env-file is naive).
   // FUTU_OPEND_WEBSOCKET_PORT/_IP are read by start.sh inside the container
   // to enable the WebSocket listener (see script/start.sh).
@@ -150,9 +182,11 @@ function writeEnvFile ({ accountId, accountPwdMd5, accountPwd }) {
   // start.sh's default `cat /etc/hostname` resolves to the host's hostname
   // (not routable inside the container's view of the host stack).
   const lines = [`FUTU_ACCOUNT_ID=${accountId}`]
-  // Prefer MD5 — start.sh consumes it directly without re-hashing and skips
-  // the deprecation warning. Fall back to plaintext if only that's set.
-  if (accountPwdMd5) {
+  // Prefer login_by_remember when enabled; otherwise prefer MD5 so start.sh
+  // consumes it directly without re-hashing or emitting a deprecation warning.
+  if (loginByRemember) {
+    lines.push('FUTU_OPEND_LOGIN_BY_REMEMBER=1')
+  } else if (accountPwdMd5) {
     lines.push(`FUTU_ACCOUNT_PWD_MD5=${accountPwdMd5}`)
   } else {
     lines.push(`FUTU_ACCOUNT_PWD=${accountPwd}`)
@@ -229,7 +263,7 @@ function tcpProbe (port, host = '127.0.0.1', timeoutMs = TIMEOUTS.tcpProbe) {
 // Only printed once login completes successfully — the WS listener is
 // announced *after* the credential check passes.
 const READY_MARKER_RE = />>>WebSocket监听地址/
-const LOGIN_FAIL_RE = />>>登录失败/
+const LOGIN_FAIL_RE = /(?:>>>登录失败|Login failed)/i
 
 // Single loop that drives the container to a "ready to serve OpenAPI" state.
 // Watches OpenD's log stream for:
@@ -352,7 +386,8 @@ function wsHandshake (host, port, { timeoutMs = TIMEOUTS.wsHandshake } = {}) {
 const ctx = {
   finalHealth: 'unknown',
   twoFaSent: false,
-  envFileWasPreExisting: false
+  envFileWasPreExisting: false,
+  loginByRemember: false
 }
 
 // Build (or reuse) the .env.e2e the compose files reference.
@@ -362,13 +397,23 @@ function prepareInputs () {
   preflight({ skipEnvCredCheck: useExistingEnvFile })
 
   if (useExistingEnvFile) {
-    output.write(`[e2e] using pre-populated ${ENV_FILE} (skipping env-var read)\n`)
+    const map = parseEnvFile(readFileSync(ENV_FILE, 'utf8'))
+    ctx.loginByRemember = parseBoolFlag(
+      map.FUTU_OPEND_LOGIN_BY_REMEMBER ?? process.env.FUTU_OPEND_LOGIN_BY_REMEMBER,
+      'FUTU_OPEND_LOGIN_BY_REMEMBER'
+    )
+    output.write(
+      `[e2e] using pre-populated ${ENV_FILE} (skipping env-var read, loginByRemember=${ctx.loginByRemember})\n`
+    )
   } else {
     const creds = readEnvCredentials()
-    const pwdSource = creds.accountPwdMd5 ? 'FUTU_ACCOUNT_PWD_MD5' : 'FUTU_ACCOUNT_PWD'
+    ctx.loginByRemember = creds.loginByRemember
+    const authSource = creds.loginByRemember
+      ? 'FUTU_OPEND_LOGIN_BY_REMEMBER'
+      : (creds.accountPwdMd5 ? 'FUTU_ACCOUNT_PWD_MD5' : 'FUTU_ACCOUNT_PWD')
     output.write(
       `[e2e] credentials from env: id length=${creds.accountId.length}, ` +
-      `pwd source=${pwdSource}\n`
+      `auth source=${authSource}\n`
     )
     writeEnvFile(creds)
   }
@@ -396,7 +441,8 @@ async function fullCleanup () {
     await composeDown({
       composeFile: COMPOSE_FILE,
       envFile: ENV_FILE,
-      projectDir: PROJECT_DIR
+      projectDir: PROJECT_DIR,
+      removeVolumes: !ctx.loginByRemember
     })
   } catch (err) {
     debugLog(`composeDown failed: ${err.message}`)

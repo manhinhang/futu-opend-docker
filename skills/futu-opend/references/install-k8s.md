@@ -79,10 +79,14 @@ swap to a pinned tag like `:ubuntu-10.4.6408` so a rolling tag update
 doesn't silently reschedule the pod with new behavior. Source of truth:
 `opend_version.json`.
 
-## WebSocket
+## WebSocket & optional CLI overrides
 
-To expose WebSocket on port `33333`, uncomment the two
-`FUTU_OPEND_WEBSOCKET_*` env entries in `deployment.yaml` before applying.
+To expose WebSocket on port `33333`, uncomment the `FUTU_OPEND_WEBSOCKET_*`
+env entries in `deployment.yaml` before applying (store
+`FUTU_OPEND_WEBSOCKET_KEY_MD5` in `futu-credentials` via `secretKeyRef`).
+Uncomment `FUTU_OPEND_LOGIN_BY_REMEMBER: "1"` (once `RememberAccList.dat` is
+cached on the PVC) or any optional `FUTU_OPEND_*` CLI override entries in
+`deployment.yaml` as needed.
 
 ## What not to do
 

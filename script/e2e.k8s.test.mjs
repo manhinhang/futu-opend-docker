@@ -85,7 +85,9 @@ const HERE = dirname(fileURLToPath(import.meta.url))
 const PROJECT_DIR = resolve(HERE, '..')
 const K8S_DIR = resolve(PROJECT_DIR, 'k8s')
 const KIND_CONFIG = resolve(K8S_DIR, 'kind-config.yaml')
-const PEM_FILE = resolve(PROJECT_DIR, 'futu.pem')
+const PEM_FILE = process.env.LOCAL_RSA_FILE_PATH
+  ? resolve(process.env.LOCAL_RSA_FILE_PATH)
+  : resolve(PROJECT_DIR, 'futu.pem')
 const ENV_FILE = resolve(PROJECT_DIR, '.env.e2e')
 
 const BACKEND = (process.env.K8S_E2E_BACKEND ?? 'kind').toLowerCase()
@@ -122,7 +124,7 @@ const RSA_OK_RE = />>>API启用RSA: 是/
 const API_LISTEN_RE = />>>API监听地址/
 const TELNET_LISTEN_RE = />>>Telnet监听地址/
 const READY_MARKER_RE = />>>WebSocket监听地址/
-const LOGIN_FAIL_RE = />>>登录失败/
+const LOGIN_FAIL_RE = /(?:>>>登录失败|Login failed)/i
 
 const debugLog = process.env.E2E_DEBUG
   ? (msg) => output.write(`[k8s-e2e:debug] ${msg}\n`)
@@ -174,31 +176,48 @@ function parseEnvFile (text) {
   return map
 }
 
+function parseBoolFlag (raw, name) {
+  const norm = (raw ?? '').trim().toLowerCase()
+  if (['', '0', 'false', 'no', 'off'].includes(norm)) return false
+  if (['1', 'true', 'yes', 'on'].includes(norm)) return true
+  throw new Error(`Invalid ${name} value "${raw}" (expected 1/true/yes/on or 0/false/no/off)`)
+}
+
 function readCredentials () {
   if (existsSync(ENV_FILE)) {
     const map = parseEnvFile(readFileSync(ENV_FILE, 'utf8'))
-    if (map.FUTU_ACCOUNT_ID && (map.FUTU_ACCOUNT_PWD_MD5 || map.FUTU_ACCOUNT_PWD)) {
-      output.write(`[k8s-e2e] credentials sourced from ${ENV_FILE}\n`)
+    const loginByRemember = parseBoolFlag(
+      map.FUTU_OPEND_LOGIN_BY_REMEMBER ?? process.env.FUTU_OPEND_LOGIN_BY_REMEMBER,
+      'FUTU_OPEND_LOGIN_BY_REMEMBER'
+    )
+    if (map.FUTU_ACCOUNT_ID && (loginByRemember || map.FUTU_ACCOUNT_PWD_MD5 || map.FUTU_ACCOUNT_PWD)) {
+      output.write(`[k8s-e2e] credentials sourced from ${ENV_FILE} (loginByRemember=${loginByRemember})\n`)
       return {
         accountId: map.FUTU_ACCOUNT_ID,
         accountPwdMd5: map.FUTU_ACCOUNT_PWD_MD5,
-        accountPwd: map.FUTU_ACCOUNT_PWD
+        accountPwd: map.FUTU_ACCOUNT_PWD,
+        loginByRemember
       }
     }
   }
   const id = process.env.FUTU_ACCOUNT_ID
   const pwdMd5 = process.env.FUTU_ACCOUNT_PWD_MD5
   const pwd = process.env.FUTU_ACCOUNT_PWD
+  const loginByRemember = parseBoolFlag(
+    process.env.FUTU_OPEND_LOGIN_BY_REMEMBER,
+    'FUTU_OPEND_LOGIN_BY_REMEMBER'
+  )
   if (!id) {
     throw new Error(
       'Missing env var: FUTU_ACCOUNT_ID. ' +
       'Set it in the shell or pre-populate .env.e2e.'
     )
   }
-  if (!pwdMd5 && !pwd) {
+  if (!loginByRemember && !pwdMd5 && !pwd) {
     throw new Error(
       'Missing password env var. Set FUTU_ACCOUNT_PWD_MD5 (preferred) or ' +
-      'the deprecated FUTU_ACCOUNT_PWD, or pre-populate .env.e2e.'
+      'the deprecated FUTU_ACCOUNT_PWD, or enable FUTU_OPEND_LOGIN_BY_REMEMBER=1, ' +
+      'or pre-populate .env.e2e.'
     )
   }
   for (const [name, value] of [['FUTU_ACCOUNT_ID', id], ['FUTU_ACCOUNT_PWD_MD5', pwdMd5], ['FUTU_ACCOUNT_PWD', pwd]]) {
@@ -206,12 +225,14 @@ function readCredentials () {
       throw new Error(`${name} contains newline(s) — strip them.`)
     }
   }
-  const pwdSource = pwdMd5 ? 'FUTU_ACCOUNT_PWD_MD5' : 'FUTU_ACCOUNT_PWD'
+  const authSource = loginByRemember
+    ? 'FUTU_OPEND_LOGIN_BY_REMEMBER'
+    : (pwdMd5 ? 'FUTU_ACCOUNT_PWD_MD5' : 'FUTU_ACCOUNT_PWD')
   output.write(
     `[k8s-e2e] credentials from env: id length=${id.length}, ` +
-    `pwd source=${pwdSource}\n`
+    `auth source=${authSource}\n`
   )
-  return { accountId: id, accountPwdMd5: pwdMd5, accountPwd: pwd }
+  return { accountId: id, accountPwdMd5: pwdMd5, accountPwd: pwd, loginByRemember }
 }
 
 async function readSmsCodeFromDrop () {
@@ -561,20 +582,27 @@ async function setupCluster () {
     // password.
     fromFile: { 'futu.pem': PEM_FILE },
     // Pass MD5 if available so the cluster never sees plaintext;
+    // omit password keys when login_by_remember is enabled;
     // fall back to the deprecated plaintext only if that's all we got.
-    fromLiteral: creds.accountPwdMd5
-      ? {
-        FUTU_ACCOUNT_ID: creds.accountId,
-        FUTU_ACCOUNT_PWD_MD5: creds.accountPwdMd5
-      }
-      : {
-        FUTU_ACCOUNT_ID: creds.accountId,
-        FUTU_ACCOUNT_PWD: creds.accountPwd
-      }
+    fromLiteral: creds.loginByRemember
+      ? { FUTU_ACCOUNT_ID: creds.accountId }
+      : (creds.accountPwdMd5
+        ? {
+          FUTU_ACCOUNT_ID: creds.accountId,
+          FUTU_ACCOUNT_PWD_MD5: creds.accountPwdMd5
+        }
+        : {
+          FUTU_ACCOUNT_ID: creds.accountId,
+          FUTU_ACCOUNT_PWD: creds.accountPwd
+        })
   })
 
   output.write(`[k8s-e2e] kubectl apply -k k8s/…\n`)
-  await kubectlApplyKustomize({ kustomizeDir: K8S_DIR, context: CONTEXT })
+  await kubectlApplyKustomize({
+    kustomizeDir: K8S_DIR,
+    context: CONTEXT,
+    extraDeploymentEnv: creds.loginByRemember ? { FUTU_OPEND_LOGIN_BY_REMEMBER: '1' } : null
+  })
 
   output.write(`[k8s-e2e] waiting for pod to enter Running…\n`)
   await waitForPodRunning()

@@ -40,6 +40,7 @@ Docker containerization for Futu OpenD — a trading API gateway for Futu Securi
 │   ├── download_futu_opend.sh  # Downloads FutuOpenD tarball (3 attempts total, fixed 2 s delay between retries)
 │   ├── check_version.js    # Version scraper with retry, timeout, validation
 │   ├── check_version.test.js   # Unit tests (node:test, CJS)
+│   ├── start.test.js       # Unit tests for start.sh CLI/XML flags (node:test, CJS)
 │   ├── e2e.test.mjs        # E2E suite (node:test, ESM, 6 assertions, live OpenD)
 │   ├── e2e.k8s.test.mjs    # K8s manifest-equivalence harness (ESM, kind|existing backend)
 │   └── lib/
@@ -58,7 +59,7 @@ Docker containerization for Futu OpenD — a trading API gateway for Futu Securi
 | Change CI triggers                     | `.github/workflows/publish.yml`                                   | Matrix: BASE_IMG × VERSION → GHCR                                                                          |
 | Update config template                 | `FutuOpenD.xml`                                                   | Placeholders: `<api_port>`, `<login_pwd_md5>`, etc.                                                        |
 | Version detection                      | `script/check_version.js`                                         | Scraper with retry, timeout, validation                                                                    |
-| Run unit tests                         | `script/check_version.test.js`                                    | `npm run test:unit`                                                                                        |
+| Run unit tests                         | `script/*.test.js`                                                | `npm run test:unit` (`check_version.test.js`, `update_docs_version.test.js`, `start.test.js`)              |
 | Run e2e suite                          | `script/e2e.test.mjs`                                             | `npm run test:e2e`; needs creds + `futu.pem` (see docs/E2E.md)                                             |
 | Run k8s e2e                            | `script/e2e.k8s.test.mjs`                                         | `npm run test:k8s` (kind = manifest-only) or `K8S_E2E_BACKEND=existing npm run test:k8s`                   |
 | Deploy on k8s                          | `k8s/`                                                            | `kubectl apply -k k8s/`; SMS/CAPTCHA flow at [k8s/README.md](k8s/README.md)                                |
@@ -75,8 +76,8 @@ Docker containerization for Futu OpenD — a trading API gateway for Futu Securi
 
 - **Multi-stage Docker**: `final-ubuntu-target` / `final-centos-target` selected by build `--target`; the unparameterised `final` alias defaults to Ubuntu. The `BASE_IMG` build arg is declared but no longer routes between targets — pass `--target` explicitly.
 - **Non-root user**: All images run as `futu` user (created at build).
-- **Env var injection**: `FUTU_ACCOUNT_ID`, `FUTU_ACCOUNT_PWD_MD5` (preferred), `FUTU_ACCOUNT_PWD` (deprecated; legacy fallback), `FUTU_OPEND_RSA_FILE_PATH`, `FUTU_OPEND_IP`, `FUTU_OPEND_PORT` (11111), `FUTU_OPEND_TELNET_PORT` (22222), `FUTU_OPEND_WEBSOCKET_PORT` / `FUTU_OPEND_WEBSOCKET_IP` (optional).
-- **Password hashing**: `FUTU_ACCOUNT_PWD_MD5` consumed directly. If unset, `start.sh` MD5-hashes `FUTU_ACCOUNT_PWD` at runtime and emits a stderr deprecation warning.
+- **Env var injection**: `FUTU_ACCOUNT_ID`, `FUTU_ACCOUNT_PWD_MD5` (preferred), `FUTU_ACCOUNT_PWD` (deprecated; legacy fallback), `FUTU_OPEND_LOGIN_BY_REMEMBER` (optional, default `0`), `FUTU_OPEND_RSA_FILE_PATH` (`/.futu/futu.pem`), `FUTU_OPEND_IP`, `FUTU_OPEND_PORT` (11111), `FUTU_OPEND_TELNET_PORT` (22222), `FUTU_OPEND_WEBSOCKET_PORT` / `FUTU_OPEND_WEBSOCKET_IP` (optional), plus optional `FUTU_OPEND_*` CLI/XML overrides (`LOGIN_REGION`, `AREA_CODE`, `LANG`, `LOG_LEVEL`, `LOG_PATH`, `NO_MONITOR`, `SIMULATE_TRADE`, `PUSH_PROTO_TYPE`, `QOT_PUSH_FREQUENCY`, `PRICE_REMINDER_PUSH`, `AUTO_HOLD_QUOTE_RIGHT`, `FUTURE_TRADE_API_TIME_ZONE`, `PDT_PROTECTION`, `DTCALL_CONFIRMATION`, `WEBSOCKET_KEY_MD5`, `WEBSOCKET_PRIVATE_KEY`, `WEBSOCKET_CERT`).
+- **Password hashing**: `FUTU_ACCOUNT_PWD_MD5` consumed directly when `FUTU_OPEND_LOGIN_BY_REMEMBER` is disabled. If unset and `FUTU_ACCOUNT_PWD` is non-empty, `start.sh` MD5-hashes it at runtime and emits a stderr deprecation warning. When `FUTU_OPEND_LOGIN_BY_REMEMBER=1` (or both password vars are empty), `<login_pwd_md5>` is commented out in `/tmp/FutuOpenD.xml`.
 - **Version tracking**: `opend_version.json` updated by scheduled CI; triggers PR on change.
 - **ESM boundary**: e2e code is `.mjs` (ESM); `check_version.test.js` stays CJS. Don't add `"type": "module"` to `package.json` until that migrates.
 - **Module conventions**: `script/lib/_pending/` holds parked experiments; never import from there in shipping code.
@@ -137,7 +138,7 @@ Local-only `node:test` suite that drives a real login. CI keeps its existing exi
 - **RSA key required**: Generate with `openssl genrsa -out futu.pem 1024`, then `chmod 0644 futu.pem` (the implicit `0600` from `genrsa` breaks the in-container `futu` UID — see [CLAUDE.md](CLAUDE.md) gotchas).
 - **Slow startup**: FutuOpenD takes 2–3 minutes to initialize; the Dockerfile healthcheck has a 180 s grace period. The compose healthcheck is misconfigured — see UNIQUE STYLES.
 - **2FA required**: First run needs SMS code input. See `## E2E TEST HARNESS` and CLAUDE.md gotchas for the three delivery routes.
-- **Tests**: `npm run test:unit` (`node --test script/check_version.test.js`) and `npm run test:e2e` (`node --test --test-timeout=600000 script/e2e.test.mjs`).
+- **Tests**: `npm run test:unit` (`node --test script/*.test.js`) and `npm run test:e2e` (`node --test --test-timeout=600000 script/e2e.test.mjs`).
 - **Download**: `bash script/download_futu_opend.sh <tarball-name>` (single positional argument; the script attempts up to 3 times with a fixed 2 s delay between retries).
 - **Login session persistence**: `futu-opend-data` named volume avoids SMS re-prompt across container recreate. Wipe with `docker compose down -v`. See [README.md](README.md) "Login session persistence" for the full story.
 - **Disclaimer**: Not affiliated with Futu Securities.
