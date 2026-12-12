@@ -53,10 +53,12 @@ def make_fake_futu(
     ord_rows=None,
     fail_stage=None,
     accinfo_transient_failures=0,
+    transient_acc_ids=None,
 ):
     events = []
     calls = []
     accinfo_attempts = 0
+    transient_ids = set(transient_acc_ids or ())
 
     class _FakeSysConfig:
         @staticmethod
@@ -114,6 +116,8 @@ def make_fake_futu(
             nonlocal accinfo_attempts
             accinfo_attempts += 1
             calls.append(("accinfo_query", trd_env, acc_id, refresh_cache))
+            if acc_id in transient_ids:
+                return -1, "此数据暂时还未准备好"
             if accinfo_attempts <= accinfo_transient_failures:
                 return -1, "此数据暂时还未准备好"
             if fail_stage == "accinfo_query":
@@ -195,9 +199,9 @@ class TestE2EPythonSdk(unittest.TestCase):
         self.assertEqual(
             calls,
             [
-                ("accinfo_query", "SIMULATE", 2222, True),
-                ("position_list_query", "SIMULATE", 2222, True),
-                ("order_list_query", "SIMULATE", 2222, True),
+                ("accinfo_query", "SIMULATE", 2222, False),
+                ("position_list_query", "SIMULATE", 2222, False),
+                ("order_list_query", "SIMULATE", 2222, False),
             ],
         )
 
@@ -212,6 +216,7 @@ class TestE2EPythonSdk(unittest.TestCase):
                 },
                 "simulate_account_count": 1,
                 "selected_sim_acc_type": "",
+                "selected_trdmarket_auth": [],
                 "accinfo": {"ok": True, "rows": 1},
                 "positions": {"ok": True, "rows": 0},
                 "orders": {"ok": True, "rows": 0},
@@ -314,6 +319,58 @@ class TestE2EPythonSdk(unittest.TestCase):
 
         self.assertEqual(result["simulate_account_count"], 2)
         self.assertEqual(result["selected_sim_acc_type"], "STOCK")
-        self.assertEqual(calls[0], ("accinfo_query", "SIMULATE", 3333, True))
+        self.assertEqual(calls[0], ("accinfo_query", "SIMULATE", 3333, False))
         self.assertNotIn("3333", json.dumps(result))
         self.assertNotIn("4444", json.dumps(result))
+
+    def test_run_probe_falls_back_to_next_simulate_account_on_not_ready(self):
+        fake_futu, events, calls = make_fake_futu(
+            acc_rows=[
+                {
+                    "trd_env": "SIMULATE",
+                    "acc_id": 3333,
+                    "sim_acc_type": "STOCK",
+                    "trdmarket_auth": ["HK"],
+                    "acc_status": "ACTIVE",
+                },
+                {
+                    "trd_env": "SIMULATE",
+                    "acc_id": 4444,
+                    "sim_acc_type": "OPTION",
+                    "trdmarket_auth": ["US", "HK"],
+                    "acc_status": "ACTIVE",
+                },
+            ],
+            transient_acc_ids={3333},
+        )
+        sleeps = []
+        stderr_buf = io.StringIO()
+        with contextlib.redirect_stderr(stderr_buf):
+            result = e2e_python_sdk.run_probe(
+                "127.0.0.1",
+                11111,
+                "/tmp/futu.pem",
+                futu_mod=fake_futu,
+                sleep_fn=sleeps.append,
+            )
+
+        self.assertEqual(sleeps, [])
+        self.assertEqual(
+            calls,
+            [
+                ("accinfo_query", "SIMULATE", 3333, False),
+                ("accinfo_query", "SIMULATE", 4444, False),
+                ("position_list_query", "SIMULATE", 4444, False),
+                ("order_list_query", "SIMULATE", 4444, False),
+            ],
+        )
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["simulate_account_count"], 2)
+        self.assertEqual(result["selected_sim_acc_type"], "OPTION")
+        self.assertEqual(result["selected_trdmarket_auth"], ["US", "HK"])
+        self.assertNotIn("3333", json.dumps(result))
+        self.assertNotIn("4444", json.dumps(result))
+        self.assertNotIn("3333", stderr_buf.getvalue())
+        self.assertNotIn("4444", stderr_buf.getvalue())
+        self.assertIn("simulate_accounts=", stderr_buf.getvalue())
+        self.assertIn(("trd_ctx.close",), events)
