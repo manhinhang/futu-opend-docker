@@ -16,8 +16,8 @@ jobs:
     outputs:
       should-build: ${{ steps.filter.outputs.code }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dorny/paths-filter@v3
+      - uses: actions/checkout@v7
+      - uses: dorny/paths-filter@v4
         id: filter
         with:
           filters: |
@@ -37,15 +37,15 @@ jobs:
       beta_version: ${{ steps.beta_version.outputs.result }}
       stable_version: ${{ steps.stable_version.outputs.result }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/github-script@v7
+      - uses: actions/checkout@v7
+      - uses: actions/github-script@v9
         id: beta_version
         with:
           script: |
             const config = require('./opend_version.json');
             return config.betaVersion;
           result-encoding: string
-      - uses: actions/github-script@v7
+      - uses: actions/github-script@v9
         id: stable_version
         with:
           script: |
@@ -53,7 +53,7 @@ jobs:
             return config.stableVersion;
           result-encoding: string
       - id: set-matrix
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         with:
           script: |
             const betaVersion = "${{ steps.beta_version.outputs.result }}";
@@ -77,10 +77,10 @@ jobs:
       BETA_VERSION: ${{ needs.extract-version.outputs.beta_version }}
       STABLE_VERSION: ${{ needs.extract-version.outputs.stable_version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Docker login
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -88,7 +88,7 @@ jobs:
 
       - name: Set tag suffix
         id: tag_suffix
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         with:
           result-encoding: string
           script: |
@@ -99,7 +99,7 @@ jobs:
             }
 
       - name: Build Docker image
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@v7
         with:
           push: false
           load: true
