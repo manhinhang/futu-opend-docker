@@ -3,7 +3,8 @@
 
 name: Check Futu OpenD Version Update
 
-on: 
+on:
+  workflow_dispatch:
   schedule:
     - cron: "0 0 * * *"
 
