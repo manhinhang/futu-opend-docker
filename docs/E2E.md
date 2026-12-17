@@ -156,7 +156,7 @@ FUTU_ACCOUNT_PWD_MD5=<md5-of-your-password>
 LOCAL_RSA_FILE_PATH=/absolute/path/to/futu.pem
 FUTU_OPEND_WEBSOCKET_PORT=33333
 FUTU_OPEND_WEBSOCKET_IP=0.0.0.0
-FUTU_OPEND_VER=10.12.7208   # mirror opend_version.json's stableVersion
+FUTU_OPEND_VER=10.13.7308   # mirror opend_version.json's stableVersion
 ```
 
 Write it with mode `0600`. The test will leave a pre-populated `.env.e2e` alone on cleanup; only files it generated itself get unlinked. If `FUTU_OPEND_LOGIN_BY_REMEMBER=1` is set in `.env.e2e` or the environment, `fullCleanup()` preserves `futu-opend-data` across runs. Both `npm run test:e2e` and `npm run test:k8s` accept `FUTU_OPEND_LOGIN_BY_REMEMBER=1` (with `e2e.k8s.test.mjs` injecting `FUTU_OPEND_LOGIN_BY_REMEMBER: "1"` onto the Deployment container env) and `LOCAL_RSA_FILE_PATH`.
