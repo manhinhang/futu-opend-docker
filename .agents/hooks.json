@@ -1,0 +1,11 @@
+{
+  "completion-check": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node \"$(git rev-parse --show-toplevel)/script/agent_completion_check.js\" --agent=antigravity",
+        "timeout": 600
+      }
+    ]
+  }
+}

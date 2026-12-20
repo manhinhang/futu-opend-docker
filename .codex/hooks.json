@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$(git rev-parse --show-toplevel)/script/agent_completion_check.js\" --agent=codex",
+            "timeout": 600,
+            "statusMessage": "Running completion check (unit tests + pre-commit)"
+          }
+        ]
+      }
+    ]
+  }
+}
