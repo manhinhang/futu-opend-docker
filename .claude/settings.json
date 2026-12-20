@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$CLAUDE_PROJECT_DIR/script/agent_completion_check.js\" --agent=claude",
+            "timeout": 600
+          }
+        ]
+      }
+    ]
+  }
+}

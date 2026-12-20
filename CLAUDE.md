@@ -48,6 +48,10 @@ echo "input_phone_verify_code -code=XXXXXX" | telnet localhost 22222
 
 # Deliver SMS 2FA to the e2e harness when running non-TTY (CI / agent)
 echo 123456 > /tmp/futu-sms-code
+
+# Dry-run the agent completion-check Stop hook (what agents run before finishing)
+echo '{}' | node script/agent_completion_check.js --agent=claude   # or antigravity / codex
+AGENT_COMPLETION_CHECK=0 claude                                     # disable the hook for a session
 ```
 
 ## Architecture: read these files in order
@@ -70,6 +74,7 @@ echo 123456 > /tmp/futu-sms-code
 - **`FUTU_OPEND_LOGIN_BY_REMEMBER=1` needs CLI `-login_account` and `RememberAccList.dat`.** FutuOpenD `10.12.7208` ignores XML `<login_account>`/`<login_pwd_md5>` in CLI mode, and older builds ignore `-login_by_remember` if `<login_pwd_md5>` is present. `start.sh` handles both by passing `-login_account=$FUTU_ACCOUNT_ID -login_by_remember=1` and commenting out `<login_pwd_md5>` in `/tmp/FutuOpenD.xml`. Remembered credentials live in `/home/futu/.com.futunn.FutuOpenD/F3CNN/LoginInfo/RememberAccList.dat` (inside `futu-opend-data`); wiping the volume clears them too.
 - **`FUTU_OPEND_*` boolean/enum validation & omitted `-console`.** FutuOpenD's `GetParamValueBool` treats non-integer strings like `false` as `true`, so `start.sh` normalizes all boolean env vars (`0`/`1`/`true`/`false`/`yes`/`no`/`on`/`off`) and fails fast on invalid enums or unpaired WebSocket TLS flags. `-console` is intentionally not exposed (`-console=0` daemonizes and exits PID 1 or silences `docker logs`).
 - **Futu rate-limits rapid login retries.** Wait 30+ minutes between aggressive debug cycles; rate-limit messages look identical to network errors.
+- **Agent completion-check Stop hook** (`.agents/hooks.json`, `.claude/settings.json`, `.codex/hooks.json` → `script/agent_completion_check.js`). On a dirty tree it runs `npm run test:unit`, Python unit tests and `pre-commit run --files <changed>`, and blocks the stop once with the failure tails. pre-commit auto-fixers (prettier, markdownlint `--fix`, shfmt, whitespace) rewrite files and report "failed" — the first block after an edit may just mean "review the reformat". Missing `node_modules` blocks with "run `npm ci`". Codex asks to trust `.codex/hooks.json` on first use and again after every edit to it.
 
 ## Pointers
 

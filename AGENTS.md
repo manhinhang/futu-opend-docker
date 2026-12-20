@@ -21,6 +21,9 @@ Docker containerization for Futu OpenD — a trading API gateway for Futu Securi
 ├── opend_version.json      # Version tracking (auto-updated by CI)
 ├── package.json            # npm scripts: test:unit, test:e2e (jsdom dep)
 ├── .env.example            # Tracked template — `cp .env.example .env`, then fill in creds (.env is gitignored)
+├── .agents/hooks.json      # Antigravity Stop hook → script/agent_completion_check.js
+├── .claude/settings.json   # Claude Code Stop hook → script/agent_completion_check.js
+├── .codex/hooks.json       # Codex Stop hook → script/agent_completion_check.js (needs one-time trust in Codex)
 ├── docs/
 │   └── E2E.md              # End-to-end test harness deep-dive
 ├── k8s/                    # Reference k8s deployment + harness backend (kind/existing)
@@ -40,6 +43,8 @@ Docker containerization for Futu OpenD — a trading API gateway for Futu Securi
 │   ├── download_futu_opend.sh  # Downloads FutuOpenD tarball (3 attempts total, fixed 2 s delay between retries)
 │   ├── check_version.js    # Version scraper with retry, timeout, validation
 │   ├── check_version.test.js   # Unit tests (node:test, CJS)
+│   ├── agent_completion_check.js       # Shared agent Stop hook: unit tests + pre-commit on dirty tree, blocks once
+│   ├── agent_completion_check.test.js  # Unit tests (node:test, CJS)
 │   ├── start.test.js       # Unit tests for start.sh CLI/XML flags (node:test, CJS)
 │   ├── docker.test.js      # Unit tests for interactive telnet login driver (node:test, CJS)
 │   ├── futu_client.test.js # Unit tests for Futu OpenAPI TCP client (node:test, CJS)
@@ -58,27 +63,28 @@ Docker containerization for Futu OpenD — a trading API gateway for Futu Securi
 
 ## WHERE TO LOOK
 
-| Task                                   | Location                                                          | Notes                                                                                                      |
-| -------------------------------------- | ----------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| Add build arg                          | `Dockerfile` (FUTU_OPEND_VER ARG sites)                           | Default `9.3.5308` is legacy; CI passes explicit value                                                     |
-| Modify startup                         | `script/start.sh`                                                 | XML sed replacement + MD5 hashing happens here                                                             |
-| Change CI triggers                     | `.github/workflows/publish.yml`                                   | Matrix: BASE_IMG × VERSION → GHCR                                                                          |
-| Update config template                 | `FutuOpenD.xml`                                                   | Placeholders: `<api_port>`, `<login_pwd_md5>`, etc.                                                        |
-| Version detection                      | `script/check_version.js`                                         | Scraper with retry, timeout, validation                                                                    |
-| Run unit tests                         | `script/*.test.js`, `script/test_*.py`                            | `npm run test:unit` + `python3 -m unittest discover -s script -p 'test_*.py'`                              |
-| Run e2e suite                          | `script/e2e.test.mjs`                                             | `npm run test:e2e` (also runs in `.github/workflows/e2e.yml`); needs creds + `futu.pem` (see docs/E2E.md)  |
-| Node OpenAPI TCP client                | `script/lib/futu-client.mjs`                                      | `InitConnect` (RSA) + `GetGlobalState` / `Trd_GetAccList` (AES-CBC)                                        |
-| Python SDK E2E probe                   | `script/e2e_python_sdk.py`                                        | Official `futu-api` `OpenQuoteContext` + `OpenSecTradeContext` (`TrdEnv.SIMULATE`)                         |
-| Run k8s e2e                            | `script/e2e.k8s.test.mjs`                                         | `npm run test:k8s` (kind = manifest-only) or `K8S_E2E_BACKEND=existing npm run test:k8s`                   |
-| Deploy on k8s                          | `k8s/`                                                            | `kubectl apply -k k8s/`; SMS/CAPTCHA flow at [k8s/README.md](k8s/README.md)                                |
-| Compose helpers (Node)                 | `script/lib/docker.mjs`                                           | `composeUp`, `driveInteractiveTelnetLogin`, `sendTelnetCommand`, `tailLogs`, `inspectHealth`               |
-| K8s helpers (Node)                     | `script/lib/k8s.mjs`                                              | `createKindCluster`, `kindLoadImage`, `tailKubectlLogs`, `startPortForward`                                |
-| Enable WebSocket                       | `script/start.sh` (websocket section)                             | Set `FUTU_OPEND_WEBSOCKET_PORT` (default disabled)                                                         |
-| Persist login session                  | `docker-compose.yaml` `futu-opend-data`                           | Mounted at `/home/futu/.com.futunn.FutuOpenD`                                                              |
-| Tweak compose env                      | `.env` (auto-loaded; copy from `.env.example`) / `.env.e2e` (e2e) | `FUTU_OPEND_VER` mirrors `opend_version.json` stable                                                       |
-| Add npm script                         | `package.json`                                                    | Currently `test:unit`, `test:e2e`                                                                          |
-| Download manually                      | `bash script/download_futu_opend.sh <tarball>`                    | Single positional arg, e.g. `Futu_OpenD_10.13.7308_Ubuntu18.04.tar.gz`; retries 3× internally              |
-| Drive install / day-2 ops via an agent | `skills/futu-opend/SKILL.md`                                      | Agent-neutral runbook: install + 2FA + restart/re-login/version-bump/teardown for compose/`docker run`/k8s |
+| Task                                   | Location                                                          | Notes                                                                                                                  |
+| -------------------------------------- | ----------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| Add build arg                          | `Dockerfile` (FUTU_OPEND_VER ARG sites)                           | Default `9.3.5308` is legacy; CI passes explicit value                                                                 |
+| Modify startup                         | `script/start.sh`                                                 | XML sed replacement + MD5 hashing happens here                                                                         |
+| Change CI triggers                     | `.github/workflows/publish.yml`                                   | Matrix: BASE_IMG × VERSION → GHCR                                                                                      |
+| Update config template                 | `FutuOpenD.xml`                                                   | Placeholders: `<api_port>`, `<login_pwd_md5>`, etc.                                                                    |
+| Version detection                      | `script/check_version.js`                                         | Scraper with retry, timeout, validation                                                                                |
+| Run unit tests                         | `script/*.test.js`, `script/test_*.py`                            | `npm run test:unit` + `python3 -m unittest discover -s script -p 'test_*.py'`                                          |
+| Run e2e suite                          | `script/e2e.test.mjs`                                             | `npm run test:e2e` (also runs in `.github/workflows/e2e.yml`); needs creds + `futu.pem` (see docs/E2E.md)              |
+| Node OpenAPI TCP client                | `script/lib/futu-client.mjs`                                      | `InitConnect` (RSA) + `GetGlobalState` / `Trd_GetAccList` (AES-CBC)                                                    |
+| Python SDK E2E probe                   | `script/e2e_python_sdk.py`                                        | Official `futu-api` `OpenQuoteContext` + `OpenSecTradeContext` (`TrdEnv.SIMULATE`)                                     |
+| Run k8s e2e                            | `script/e2e.k8s.test.mjs`                                         | `npm run test:k8s` (kind = manifest-only) or `K8S_E2E_BACKEND=existing npm run test:k8s`                               |
+| Deploy on k8s                          | `k8s/`                                                            | `kubectl apply -k k8s/`; SMS/CAPTCHA flow at [k8s/README.md](k8s/README.md)                                            |
+| Compose helpers (Node)                 | `script/lib/docker.mjs`                                           | `composeUp`, `driveInteractiveTelnetLogin`, `sendTelnetCommand`, `tailLogs`, `inspectHealth`                           |
+| K8s helpers (Node)                     | `script/lib/k8s.mjs`                                              | `createKindCluster`, `kindLoadImage`, `tailKubectlLogs`, `startPortForward`                                            |
+| Enable WebSocket                       | `script/start.sh` (websocket section)                             | Set `FUTU_OPEND_WEBSOCKET_PORT` (default disabled)                                                                     |
+| Persist login session                  | `docker-compose.yaml` `futu-opend-data`                           | Mounted at `/home/futu/.com.futunn.FutuOpenD`                                                                          |
+| Tweak compose env                      | `.env` (auto-loaded; copy from `.env.example`) / `.env.e2e` (e2e) | `FUTU_OPEND_VER` mirrors `opend_version.json` stable                                                                   |
+| Add npm script                         | `package.json`                                                    | Currently `test:unit`, `test:e2e`                                                                                      |
+| Download manually                      | `bash script/download_futu_opend.sh <tarball>`                    | Single positional arg, e.g. `Futu_OpenD_10.13.7308_Ubuntu18.04.tar.gz`; retries 3× internally                          |
+| Drive install / day-2 ops via an agent | `skills/futu-opend/SKILL.md`                                      | Agent-neutral runbook: install + 2FA + restart/re-login/version-bump/teardown for compose/`docker run`/k8s             |
+| Agent completion-check hooks           | `script/agent_completion_check.js`                                | Wired from `.agents/hooks.json`, `.claude/settings.json`, `.codex/hooks.json`; disable with `AGENT_COMPLETION_CHECK=0` |
 
 ## CONVENTIONS
 
@@ -89,6 +95,7 @@ Docker containerization for Futu OpenD — a trading API gateway for Futu Securi
 - **Version tracking**: `opend_version.json` updated by scheduled CI; triggers PR on change.
 - **ESM boundary**: e2e code is `.mjs` (ESM); `check_version.test.js` stays CJS. Don't add `"type": "module"` to `package.json` until that migrates.
 - **Module conventions**: `script/lib/_pending/` holds parked experiments; never import from there in shipping code.
+- **Agent Stop hooks**: all agents share `script/agent_completion_check.js`; per-agent config files stay thin (one `Stop` handler each). The script must always print exactly one JSON object and exit `0` so every agent fails open; it skips on a clean tree and blocks at most once per turn (`continuationActive` / `stop_hook_active`).
 
 ## ANTI-PATTERNS (THIS PROJECT)
 
