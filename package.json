@@ -5,6 +5,6 @@
     "test:k8s": "node --test --test-timeout=900000 script/e2e.k8s.test.mjs"
   },
   "dependencies": {
-    "jsdom": "24.1.3"
+    "jsdom": "31.3.0"
   }
 }
