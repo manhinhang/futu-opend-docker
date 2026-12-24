@@ -18,7 +18,7 @@ This suite fills that gap. It catches:
 - WebSocket / port-mapping configuration mistakes
 - OpenAPI RSA + AES-128-CBC handshake, `GetGlobalState`, simulated (`TrdEnv_Simulate`) trading, and official `futu-api` Python SDK compatibility across both `ubuntu` and `centos` targets
 
-CI publish builds keep their existing exit-code gate; `.github/workflows/e2e.yml` runs the full E2E suite on `workflow_dispatch`, pushes to `main`, and same-repo PRs (skipping docs-only changes and fork PRs).
+CI publish builds keep their existing exit-code gate; `.github/workflows/e2e.yml` runs the full E2E suite on `workflow_dispatch`, pushes to `main`, and same-repo PRs (skipping docs-only changes, fork PRs, and Dependabot PRs).
 
 ## What it verifies
 
@@ -179,7 +179,7 @@ The 5-minute file-drop timeout is enough for a normal SMS round-trip; the overal
 
 - **Secrets**: `FUTU_ACCOUNT_ID`, `FUTU_ACCOUNT_PWD_MD5`, and `FUTU_ACCOUNT_PWD` repository secrets (dedicated paper-trade-only account; `FUTU_ACCOUNT_PWD` is used in runner memory to answer OpenD 10.12+'s interactive telnet login prompt and masked by GitHub Actions).
 - **Triggers**: `workflow_dispatch` (input `base_img`: `all` / `ubuntu` / `centos`), `push` on `main`, and `pull_request` on `main`.
-- **Fork PR safety**: `unit-tests` (Node + Python unit tests) runs on all PRs without secrets. The `e2e` job skips fork PRs and docs-only changes.
+- **Fork and Dependabot PR safety**: `unit-tests` (Node + Python unit tests) runs on all PRs without secrets. The `e2e` job skips fork PRs, Dependabot PRs (GitHub withholds Actions repository secrets from `dependabot[bot]` `pull_request` workflows; `e2e` still runs on `push` to `main` after merge), and docs-only changes.
 - **Rate-limit / session guard**: workflow-level `concurrency: { group: futu-opend-e2e, cancel-in-progress: false }` and `strategy: { max-parallel: 1, fail-fast: true }` execute `ubuntu` and `centos` sequentially so concurrent logins never kick sessions or trigger Futu's 30-minute rate limit.
 
 ## Module reference
